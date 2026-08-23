@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Environment variables & local secrets
+.env
+.env.local
+.env.*.local
+cookies.txt
+
+# Dynamic runtime folders
+downloads/
+logs/
+
+# Media & Temporary download files
+*.mp4
+*.webm
+*.m4a
+*.mp3
+*.wav
+*.mkv
+*.tmp
+*.temp
+*.part
+*.ytdl
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Test & Debug artifacts
+error.json
+dl_error.txt
+curl_test.*
+test-*.js
+test.js
+read_files.js
+network_info.txt
+
+# IDE & Editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Build & Android artifacts (if any)
+.gradle/
+build/
+*.class

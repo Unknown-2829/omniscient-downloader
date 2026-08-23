@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Omniscient All-in-One Video & Audio Downloader</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
+    <link rel="stylesheet" href="style.css?v=3">
+    <!-- FontAwesome for icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+</head>
+<body>
+    <div class="circles">
+        <div class="circle circle-1"></div>
+        <div class="circle circle-2"></div>
+        <div class="circle circle-3"></div>
+    </div>
+
+    <main class="container">
+        <header class="header">
+            <h1 class="logo">
+                <i class="fa-solid fa-cloud-arrow-down gradient-text"></i>
+                <span class="gradient-text">Omniscient</span> All-in-One
+            </h1>
+            <p class="subtitle">Download videos, reels, shorts & audio from <b>YouTube, Instagram, TikTok, Snapchat, Twitter/X, Facebook</b> & 1000+ sites.<br>Ultra-fast, high quality, 100% free.</p>
+        </header>
+
+        <section class="search-section">
+            <form id="fetchForm" class="search-box">
+                <i class="fa-solid fa-link search-icon"></i>
+                <input type="url" id="urlInput" placeholder="Paste link from YouTube, Instagram, TikTok, Snapchat, Twitter/X, Facebook..." required autocomplete="off">
+                <button type="submit" id="fetchBtn">
+                    <span class="btn-text">Search</span>
+                    <i class="fa-solid fa-arrow-right"></i>
+                </button>
+            </form>
+
+            <div class="platform-badges">
+                <a href="https://www.youtube.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-youtube color-yt"></i> YouTube</a>
+                <a href="https://www.instagram.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-instagram color-ig"></i> Instagram</a>
+                <a href="https://www.tiktok.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-tiktok color-tt"></i> TikTok</a>
+                <a href="https://www.snapchat.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-snapchat color-sc"></i> Snapchat</a>
+                <a href="https://x.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-x-twitter color-tw"></i> X / Twitter</a>
+                <a href="https://www.facebook.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-facebook color-fb"></i> Facebook</a>
+                <a href="https://www.reddit.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-reddit color-rd"></i> Reddit</a>
+            </div>
+
+            <div id="loading" class="loading hidden">
+                <div class="spinner"></div>
+                <p>Analyzing media link...</p>
+            </div>
+            <div id="errorMessage" class="error-message hidden"></div>
+        </section>
+
+        <section id="resultSection" class="result-section hidden">
+            <div class="card glass">
+                <div class="video-preview">
+                    <img id="videoThumb" src="" alt="Video Thumbnail">
+                </div>
+                <div class="video-info">
+                    <h2 id="videoTitle">Video Title Loading...</h2>
+                    <p id="videoDuration" class="meta-info"><i class="fa-regular fa-clock"></i> <span>00:00</span></p>
+                    <div class="download-controls">
+                        <div class="select-wrapper format-wrapper">
+                            <select id="formatSelect">
+                                <option value="mp4">Video (MP4)</option>
+                                <option value="mp3">Audio (MP3)</option>
+                            </select>
+                            <i class="fa-solid fa-chevron-down select-icon"></i>
+                        </div>
+
+                        <div class="select-wrapper quality-wrapper" id="qualityWrapper">
+                            <select id="qualitySelect">
+                                <option value="" disabled selected>Select Quality</option>
+                                <!-- Formats injected by JS -->
+                            </select>
+                            <i class="fa-solid fa-chevron-down select-icon"></i>
+                        </div>
+                        
+                        <button id="downloadBtn" class="primary-btn">
+                            <i class="fa-solid fa-download"></i> Download
+                        </button>
+                    </div>
+                    
+                    <div class="progress-container hidden" id="progressContainer">
+                        <div class="progress-header">
+                            <p class="progress-text" id="progressText">Preparing download...</p>
+                            <span class="progress-percent" id="progressPercent">0%</span>
+                        </div>
+                        <div class="progress-bar-bg">
+                            <div class="progress-bar-fill" id="progressFill"></div>
+                        </div>
+                        <p class="progress-info" id="progressInfo"></p>
+                    </div>
+                </div>
+            </div>
+        </section>
+        
+        <footer>
+            <p>Powered By Omniscient Intelligence &copy; 2026</p>
+        </footer>
+    </main>
+
+    <script src="script.js?v=4"></script>
+</body>
+</html>
