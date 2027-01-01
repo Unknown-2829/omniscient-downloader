@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: omniscient-downloader
+    env: docker
+    plan: free
+    dockerContext: .
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: NODE_ENV
+        value: production
+      - key: ENABLE_WARP
+        value: "true"
+      - key: SKIP_YTDLP_UPDATE
+        value: "true"
+      - key: DELETE_FROM_CLOUD_AFTER_DOWNLOAD
+        value: "true"
+      - key: RATE_LIMIT_MAX
+        value: "180"
+      - key: DOWNLOAD_LIMIT_MAX
+        value: "30"
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: WARP_LICENSE_KEY
+        sync: false
+      - key: PROXY_URL
+        sync: false
+      - key: PROXY_LIST
+        sync: false
+      - key: COOKIES_BASE64
+        sync: false
+      - key: S3_REGION
+        value: "us-east-1"
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_BUCKET_NAME
+        sync: false
+      - key: S3_ENDPOINT
+        sync: false

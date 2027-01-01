@@ -4,123 +4,246 @@ try {
 
 const express = require('express');
 const cors = require('cors');
+const rateLimit = require('express-rate-limit');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const net = require('net');
 const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
 const logger = require('./logger');
 const storage = require('./storage');
 
+// Resolve yt-dlp binary (from youtube-dl-exec or system PATH)
 let youtubedl = null;
 let ytdlpPath = null;
 try {
     youtubedl = require('youtube-dl-exec');
     ytdlpPath = youtubedl.constants ? youtubedl.constants.YOUTUBE_DL_PATH : null;
 } catch (e) {
-    console.warn('[Server] youtube-dl-exec notice:', e.message);
+    logger.warn(`youtube-dl-exec not available: ${e.message}`);
+}
+if (!ytdlpPath || !fs.existsSync(ytdlpPath)) {
+    try {
+        execSync('yt-dlp --version', { stdio: 'ignore' });
+        ytdlpPath = 'yt-dlp';
+        logger.info('Using system yt-dlp binary');
+    } catch {
+        ytdlpPath = null;
+    }
 }
 
-// Try to find ffmpeg - prefer system ffmpeg (from Docker apt install), fallback to ffmpeg-static
-let ffmpegPath = 'ffmpeg'; // Default: system ffmpeg
+// Resolve ffmpeg binary (prefer system ffmpeg, fallback to ffmpeg-static)
+let ffmpegPath = null;
 try {
     execSync('ffmpeg -version', { stdio: 'ignore' });
+    ffmpegPath = 'ffmpeg';
     logger.info('Using system ffmpeg');
-} catch (e) {
+} catch {
     try {
         const ffmpegStatic = require('ffmpeg-static');
         if (ffmpegStatic && fs.existsSync(ffmpegStatic)) {
             ffmpegPath = ffmpegStatic;
             logger.info(`Using ffmpeg-static: ${ffmpegPath}`);
         }
-    } catch (e2) {
-        logger.warn('No ffmpeg found - merging may fail');
+    } catch {
+        logger.warn('No ffmpeg binary found — stream merging may be unavailable');
     }
 }
 
 // Ensure binary execution permissions (Linux/Docker)
 try {
-    if (ffmpegPath !== 'ffmpeg' && fs.existsSync(ffmpegPath)) {
+    if (ffmpegPath && ffmpegPath !== 'ffmpeg' && fs.existsSync(ffmpegPath)) {
         fs.chmodSync(ffmpegPath, 0o755);
     }
-    if (ytdlpPath && fs.existsSync(ytdlpPath)) {
+    if (ytdlpPath && ytdlpPath !== 'yt-dlp' && fs.existsSync(ytdlpPath)) {
         fs.chmodSync(ytdlpPath, 0o755);
     }
-} catch (chmodErr) {}
+} catch {}
 
-// Self-update yt-dlp on startup for latest YouTube fixes
-async function updateYtdlp() {
-    if (!ytdlpPath) return;
-    try {
-        logger.info('Updating yt-dlp to latest version...');
-        execSync(`"${ytdlpPath}" --update-to nightly`, { timeout: 30000, stdio: 'ignore' });
-        logger.info('yt-dlp updated successfully');
-    } catch (e) {
-        try {
-            execSync(`"${ytdlpPath}" -U`, { timeout: 30000, stdio: 'ignore' });
-            logger.info('yt-dlp updated (stable)');
-        } catch (e2) {
-            logger.warn(`yt-dlp update skipped: ${e2.message}`);
-        }
-    }
+// Non-blocking background yt-dlp update (never blocks Render health checks!)
+function updateYtdlpAsync() {
+    if (!ytdlpPath || ytdlpPath === 'yt-dlp') return;
+    if (process.env.SKIP_YTDLP_UPDATE === 'true') return;
+    logger.info('Checking for yt-dlp nightly updates in background...');
+    const child = spawn(ytdlpPath, ['--update-to', 'nightly'], { stdio: 'ignore' });
+    const killer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch {}
+    }, 45_000);
+    child.on('close', (code) => {
+        clearTimeout(killer);
+        if (code === 0) logger.info('yt-dlp updated in background');
+        else logger.warn(`yt-dlp background update exited with code ${code} (continuing with current binary)`);
+    });
+    child.on('error', () => clearTimeout(killer));
 }
-updateYtdlp();
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const WARP_HOST = process.env.WARP_HOST || '127.0.0.1';
+const WARP_PORT = Number(process.env.WARP_PORT) || 4001;
+const INFO_CACHE_TTL_MS = 5 * 60 * 1000;
+const INFO_CACHE_MAX = 200;
 
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.set('trust proxy', 1);
+
+// Flexible CORS so static frontends (Cloudflare Pages / Vercel) can pair with Render Bridge
+const allowedOriginsEnv = (process.env.ALLOWED_ORIGINS || '').trim();
+const allowedOrigins = allowedOriginsEnv
+    ? allowedOriginsEnv.split(',').map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean)
+    : null;
+
+app.use(cors({
+    origin: (origin, cb) => {
+        if (!allowedOrigins || !origin) return cb(null, true);
+        if (allowedOrigins.includes(origin)) return cb(null, true);
+        return cb(new Error('Origin not allowed by CORS'));
+    },
+    exposedHeaders: ['Content-Disposition', 'Content-Length', 'X-Omniscient-Mode']
+}));
+
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+
+// Cross-origin isolation headers so FFmpeg WASM multi-threading works even on Render directly
+app.use((req, res, next) => {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+});
+
+// Rate limiting (wired from .env.example config)
+const generalLimiter = rateLimit({
+    windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000,
+    max: Number(process.env.RATE_LIMIT_MAX) || 180,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many requests. Please slow down and try again shortly.' }
+});
+
+const downloadLimiter = rateLimit({
+    windowMs: Number(process.env.DOWNLOAD_LIMIT_WINDOW_MS) || 60 * 60 * 1000,
+    max: Number(process.env.DOWNLOAD_LIMIT_MAX) || 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Download limit reached for this window. Please try again later.' }
+});
+
+app.use('/api', generalLimiter);
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Progress clients map: jobId -> res
+// Active SSE, child processes & legacy job tracking
 const progressClients = new Map();
-// Active downloads map: tempId -> file metadata
 const activeJobs = new Map();
+const activeChildren = new Set();
+const infoCache = new Map(); // normalizedUrl -> { ts, data, rawInfo }
+const MAX_INFO_STDOUT_BYTES = 8 * 1024 * 1024; // 8 MB RAM guard for Render Free 512 MB
 
-// Helper to normalize video URLs across all supported platforms
+const ALLOWED_FORMATS = new Set(['mp4', 'mkv', 'webm', 'mp3', 'm4a', 'wav', 'opus', 'flac', 'aac']);
+const AUDIO_FORMATS = new Set(['mp3', 'm4a', 'wav', 'opus', 'flac', 'aac']);
+const ALLOWED_BITRATES = new Set(['96k', '128k', '192k', '256k', '320k']);
+const FORMAT_ID_RE = /^[A-Za-z0-9._+-]{1,40}$/;
+const LANG_RE = /^[A-Za-z0-9_-]{1,20}$/;
+
+const IP_LOCKED_HOST_PATTERNS = [
+    /\.googlevideo\.com$/i,
+    /\.fbcdn\.net$/i,
+    /\.cdninstagram\.com$/i
+];
+
+function isPrivateOrBlockedHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host) return true;
+    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return true;
+    if (host === '::1' || host === '0.0.0.0') return true;
+    if (net.isIPv4(host)) {
+        const [a, b] = host.split('.').map(Number);
+        if (a === 10 || a === 127 || a === 0) return true;
+        if (a === 169 && b === 254) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+    }
+    if (net.isIPv6(host)) {
+        if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) return true;
+    }
+    return false;
+}
+
+function validateExternalUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return { ok: false, error: 'URL is required' };
+    if (rawUrl.length > 2048) return { ok: false, error: 'URL is too long' };
+    let parsed;
+    try {
+        parsed = new URL(rawUrl.trim());
+    } catch {
+        return { ok: false, error: 'Invalid URL format' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, error: 'Only http:// and https:// URLs are allowed' };
+    }
+    if (isPrivateOrBlockedHost(parsed.hostname)) {
+        return { ok: false, error: 'Private or local network URLs are blocked' };
+    }
+    return { ok: true, url: normalizeUrl(parsed.href), parsed };
+}
+
 function normalizeUrl(inputUrl) {
     try {
         const parsed = new URL(inputUrl);
         if (parsed.hostname.includes('youtu.be')) {
-            const videoId = parsed.pathname.replace('/', '').split('?')[0];
-            return `https://www.youtube.com/watch?v=${videoId}`;
-        }
-        if (parsed.hostname.includes('youtube.com')) {
-            if (parsed.pathname.startsWith('/shorts/')) {
-                const videoId = parsed.pathname.replace('/shorts/', '').split('?')[0];
-                return `https://www.youtube.com/watch?v=${videoId}`;
-            }
-            const videoId = parsed.searchParams.get('v');
+            const videoId = parsed.pathname.slice(1).split('/')[0];
             if (videoId) return `https://www.youtube.com/watch?v=${videoId}`;
         }
-    } catch (e) {}
+        if (parsed.hostname.includes('youtube.com')) {
+            const m = parsed.pathname.match(/^\/(?:shorts|live|embed)\/([^/?#]+)/);
+            if (m) return `https://www.youtube.com/watch?v=${m[1]}`;
+            const videoId = parsed.searchParams.get('v');
+            if (videoId && !parsed.pathname.includes('/playlist')) {
+                return `https://www.youtube.com/watch?v=${videoId}`;
+            }
+        }
+    } catch {}
     return inputUrl;
 }
 
 function extractVideoId(url) {
     try {
         const parsed = new URL(url);
-        if (parsed.hostname.includes('youtu.be')) return parsed.pathname.replace('/', '').split('?')[0];
+        if (parsed.hostname.includes('youtu.be')) return parsed.pathname.slice(1).split('/')[0] || null;
         if (parsed.hostname.includes('youtube.com')) {
-            if (parsed.pathname.startsWith('/shorts/')) return parsed.pathname.replace('/shorts/', '').split('?')[0];
+            const m = parsed.pathname.match(/^\/(?:shorts|live|embed)\/([^/?#]+)/);
+            if (m) return m[1];
             return parsed.searchParams.get('v');
         }
-    } catch (e) {}
+    } catch {}
     return null;
 }
 
-// Check if WARP SOCKS5 proxy is actually alive and responsive
-async function isProxyAlive(proxyHost = '127.0.0.1', proxyPort = 4001, timeoutMs = 3000) {
+function sanitizeFilename(name, fallback = 'omniscient-media') {
+    const cleaned = String(name || '')
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .replace(/[/\\?%*:|"<>]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 150);
+    return cleaned || fallback;
+}
+
+function setContentDisposition(res, filename) {
+    const safe = sanitizeFilename(filename, 'download.mp4');
+    const ascii = safe.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+    res.setHeader('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`);
+}
+
+function isProxyAlive(host = WARP_HOST, port = WARP_PORT, timeoutMs = 1500) {
     return new Promise((resolve) => {
-        const net = require('net');
         const socket = new net.Socket();
         const timer = setTimeout(() => {
             socket.destroy();
             resolve(false);
         }, timeoutMs);
-
-        socket.connect(proxyPort, proxyHost, () => {
+        socket.connect(port, host, () => {
             clearTimeout(timer);
             socket.destroy();
             resolve(true);
@@ -132,183 +255,722 @@ async function isProxyAlive(proxyHost = '127.0.0.1', proxyPort = 4001, timeoutMs
     });
 }
 
-// Stream Downloader (using Node https module)
-function downloadStreamToFile(url, destPath, maxRedirects = 5) {
-    return new Promise((resolve, reject) => {
-        if (maxRedirects <= 0) return reject(new Error('Too many redirects'));
-        const protocol = url.startsWith('https') ? require('https') : require('http');
-
-        const req = protocol.get(url, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                'Accept': '*/*',
-                'Referer': 'https://www.google.com/'
-            },
-            timeout: 120000
-        }, (response) => {
-            if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
-                downloadStreamToFile(response.headers.location, destPath, maxRedirects - 1).then(resolve).catch(reject);
-                return;
-            }
-            if (response.statusCode !== 200) {
-                return reject(new Error(`HTTP ${response.statusCode} downloading stream`));
-            }
-
-            const file = fs.createWriteStream(destPath);
-            response.pipe(file);
-            file.on('finish', () => {
-                file.close(() => {
-                    const stat = fs.statSync(destPath);
-                    if (stat.size < 1000) {
-                        reject(new Error('Downloaded file too small'));
-                    } else {
-                        resolve();
-                    }
-                });
-            });
-            file.on('error', (err) => {
-                try { fs.unlinkSync(destPath); } catch (e) {}
-                reject(err);
-            });
-        });
-
-        req.on('error', (err) => {
-            try { fs.unlinkSync(destPath); } catch (e) {}
-            reject(err);
-        });
-        req.on('timeout', () => {
-            req.destroy();
-            reject(new Error('Stream download timeout (120s)'));
-        });
-    });
-}
-
-// Fast Cobalt API Engine
-async function fetchFromCobaltApi(url, quality, format) {
-    const videoId = extractVideoId(url);
-    const fullUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : url;
-
-    const cobaltEndpoints = [
-        'https://api.cobalt.tools/',
-        'https://cobalt-api.hyper.lol/',
-        'https://cobalt.q137.net/api/json',
-        'https://cobalt.api.sc7.io/',
-        'https://cobalt.imput.net/'
-    ];
-
-    const qualityMap = { '360': '360', '480': '480', '720': '720', '1080': '1080', '1440': '1440', '2160': '2160', '4320': '4320' };
-    const vQuality = qualityMap[String(quality)] || '720';
-
-    const payload = { url: fullUrl };
-    if (format === 'mp3') {
-        payload.downloadMode = 'audio';
-        payload.audioFormat = 'mp3';
-    } else {
-        payload.videoQuality = String(vQuality);
+function getSelectedProxy(proxyAlive) {
+    if (process.env.PROXY_URL && process.env.PROXY_URL.trim()) {
+        return process.env.PROXY_URL.trim();
     }
-
-    const headers = {
-        'Accept': 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-    };
-
-    const requests = cobaltEndpoints.map(async (baseUrl) => {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
-
-        try {
-            const res = await fetch(baseUrl, {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify(payload),
-                signal: controller.signal
-            });
-            clearTimeout(timeout);
-
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json();
-
-            if (data.status === 'tunnel' && data.url) {
-                return { type: 'tunnel', url: data.url, filename: data.filename || `video.${format}` };
-            }
-            if ((data.status === 'redirect' || data.status === 'stream') && data.url) {
-                return { type: 'redirect', url: data.url, filename: data.filename || `video.${format}` };
-            }
-            if (data.status === 'picker' && data.picker && data.picker.length > 0) {
-                return { type: 'redirect', url: data.picker[0].url, filename: data.filename || `video.${format}` };
-            }
-            if (data.url) {
-                return { type: 'redirect', url: data.url, filename: data.filename || `video.${format}` };
-            }
-            throw new Error('No URL returned');
-        } catch (e) {
-            clearTimeout(timeout);
-            throw e;
-        }
-    });
-
-    try {
-        return await Promise.any(requests);
-    } catch (e) {
-        return null;
+    if (process.env.PROXY_LIST && process.env.PROXY_LIST.trim()) {
+        const list = process.env.PROXY_LIST.split(',').map((s) => s.trim()).filter(Boolean);
+        if (list.length > 0) return list[Math.floor(Math.random() * list.length)];
     }
-}
-
-// VKR Downloader API Engine
-async function fetchFromVKRApi(url, quality, format) {
-    try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 8000);
-        const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' };
-
-        const res = await fetch(`https://api.vkrdown.com/v1/yt?url=${encodeURIComponent(url)}`, {
-            headers,
-            signal: controller.signal
-        });
-        clearTimeout(timeout);
-
-        if (res.ok) {
-            const data = await res.json();
-            if (data && data.data && data.data.downloads && Array.isArray(data.data.downloads)) {
-                const downloads = data.data.downloads;
-                if (format === 'mp3') {
-                    const audio = downloads.find(d => d.format === 'mp3' || (d.quality && d.quality.includes('audio'))) || downloads[0];
-                    if (audio && audio.url) return { type: 'redirect', url: audio.url, filename: `${data.data.title || 'audio'}.mp3` };
-                } else {
-                    const targetHeight = Number(quality) || 720;
-                    const video = downloads.find(d => d.quality && d.quality.includes(String(targetHeight))) || downloads[0];
-                    if (video && video.url) return { type: 'redirect', url: video.url, filename: `${data.data.title || 'video'}_${quality || 'HD'}p.mp4` };
-                }
-            }
-        }
-    } catch (e) {}
+    if (proxyAlive) return `socks5h://${WARP_HOST}:${WARP_PORT}`;
     return null;
 }
 
-// yt-dlp download using spawn (with full stderr capture for debugging)
-function runYtdlp(url, args, jobId) {
+function buildCommonYtdlpArgs(url, proxyUrl) {
+    const args = [
+        '--no-check-certificates',
+        '--no-warnings',
+        '--geo-bypass',
+        '--no-playlist',
+        '--socket-timeout', '15',
+        '--js-runtimes', 'node'
+    ];
+    if (process.env.YTDLP_REMOTE_COMPONENTS) {
+        args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS.trim());
+    }
+    // Optional custom player client override via env; otherwise let latest yt-dlp pick automatically
+    if (process.env.YTDLP_PLAYER_CLIENT && (url.includes('youtube.com') || url.includes('youtu.be'))) {
+        args.push('--extractor-args', `youtube:player_client=${process.env.YTDLP_PLAYER_CLIENT.trim()}`);
+    }
+    if (process.env.YTDLP_USER_AGENT) {
+        args.push('--add-header', `user-agent:${process.env.YTDLP_USER_AGENT.trim()}`);
+    }
+    if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE.trim())) {
+        args.push('--cookies', process.env.COOKIES_FILE.trim());
+    }
+    if (proxyUrl) {
+        args.push('--proxy', proxyUrl);
+    }
+    if (ffmpegPath && ffmpegPath !== 'ffmpeg') {
+        args.push('--ffmpeg-location', ffmpegPath);
+    }
+    return args;
+}
+
+function killChildSafely(child) {
+    if (!child || child.killed) return;
+    activeChildren.delete(child);
+    try { child.kill('SIGTERM'); } catch {}
+    const timer = setTimeout(() => {
+        try { if (!child.killed) child.kill('SIGKILL'); } catch {}
+    }, 2000);
+    if (timer.unref) timer.unref();
+}
+
+function getCachedInfo(url) {
+    const hit = infoCache.get(url);
+    if (!hit) return null;
+    if (Date.now() - hit.ts > INFO_CACHE_TTL_MS) {
+        infoCache.delete(url);
+        return null;
+    }
+    return hit;
+}
+
+function setCachedInfo(url, data, rawInfo) {
+    if (infoCache.size >= INFO_CACHE_MAX) {
+        const oldestKey = infoCache.keys().next().value;
+        if (oldestKey) infoCache.delete(oldestKey);
+    }
+    infoCache.set(url, { ts: Date.now(), data, rawInfo });
+}
+
+function fetchJsonWithYtdlp(url, proxyUrl, timeoutMs = 25_000) {
+    return new Promise((resolve, reject) => {
+        if (!ytdlpPath) return reject(new Error('yt-dlp binary not available'));
+        const args = [...buildCommonYtdlpArgs(url, proxyUrl), '--dump-single-json', '--skip-download', url];
+        const child = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+        activeChildren.add(child);
+        let stdout = '';
+        let stdoutBytes = 0;
+        let stderr = '';
+        let abortedForSize = false;
+        const timer = setTimeout(() => {
+            killChildSafely(child);
+            reject(new Error('Info lookup timed out'));
+        }, timeoutMs);
+
+        child.stdout.on('data', (chunk) => {
+            stdoutBytes += chunk.length;
+            if (stdoutBytes > MAX_INFO_STDOUT_BYTES) {
+                abortedForSize = true;
+                killChildSafely(child);
+                return;
+            }
+            stdout += chunk.toString();
+        });
+        child.stderr.on('data', (chunk) => {
+            if (stderr.length < 4096) stderr += chunk.toString();
+        });
+        child.on('error', (err) => {
+            clearTimeout(timer);
+            activeChildren.delete(child);
+            reject(err);
+        });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            activeChildren.delete(child);
+            if (abortedForSize) return reject(new Error('Media metadata response exceeded size limit'));
+            if (code !== 0) {
+                const lines = stderr.split('\n').filter((l) => l.trim());
+                const errLine = lines.find((l) => /ERROR|Unable|Sign in|Private|Unavailable/i.test(l)) || lines[lines.length - 1] || `yt-dlp exit ${code}`;
+                return reject(new Error(errLine));
+            }
+            try {
+                resolve(JSON.parse(stdout));
+            } catch {
+                reject(new Error('Failed to parse media metadata'));
+            }
+        });
+    });
+}
+
+function normalizeYtdlpInfo(info, videoId) {
+    const rawFormats = Array.isArray(info.formats) ? info.formats : [];
+
+    // Deduplicate best video representation per resolution+fps bucket
+    const videoBuckets = new Map();
+    const audioList = [];
+
+    for (const f of rawFormats) {
+        if (!f || !f.format_id) continue;
+        const hasVideo = f.vcodec && f.vcodec !== 'none';
+        const hasAudio = f.acodec && f.acodec !== 'none';
+        const filesize = Number(f.filesize || f.filesize_approx) || 0;
+
+        const proto = String(f.protocol || '').toLowerCase();
+        const isHls = proto.includes('m3u8');
+        const isDirectHttp = proto === 'https' || proto === 'http';
+
+        if (hasVideo && f.height && f.height >= 144) {
+            const fps = f.fps ? Math.round(f.fps) : 30;
+            const key = `${f.height}p${fps > 30 ? fps : ''}`;
+            const score =
+                (isDirectHttp ? 600 : (isHls ? -400 : 0)) +
+                (hasAudio ? 400 : 0) +
+                (f.ext === 'mp4' ? 200 : 0) +
+                (String(f.vcodec).startsWith('avc1') ? 100 : 0) +
+                (filesize > 0 ? 50 : 0) +
+                (Number(f.tbr) || 0) * 0.01;
+            const existing = videoBuckets.get(key);
+            if (!existing || score > existing._score) {
+                videoBuckets.set(key, {
+                    _score: score,
+                    formatId: String(f.format_id),
+                    height: Number(f.height),
+                    fps,
+                    ext: f.ext || 'mp4',
+                    protocol: proto,
+                    vcodec: f.vcodec || '',
+                    acodec: hasAudio ? f.acodec : 'none',
+                    hasAudio: !!hasAudio,
+                    filesize,
+                    tbr: Number(f.tbr) || 0,
+                    label: key
+                });
+            }
+        } else if (hasAudio && !hasVideo && !isHls) {
+            audioList.push({
+                formatId: String(f.format_id),
+                ext: f.ext === 'webm' ? 'opus' : (f.ext || 'm4a'),
+                acodec: f.acodec || '',
+                bitrateLabel: f.abr ? `${Math.round(f.abr)} kbps` : (f.tbr ? `${Math.round(f.tbr)} kbps` : 'Audio'),
+                abr: Number(f.abr || f.tbr) || 0,
+                filesize,
+                label: `${f.ext === 'webm' ? 'OPUS' : (f.ext || 'M4A').toUpperCase()} • ${f.abr ? Math.round(f.abr) + ' kbps' : 'Best'}`
+            });
+        }
+    }
+
+    const formats = Array.from(videoBuckets.values())
+        .sort((a, b) => (b.height - a.height) || (b.fps - a.fps))
+        .map(({ _score, ...clean }) => clean);
+
+    audioList.sort((a, b) => b.abr - a.abr);
+    const audioFormats = audioList.slice(0, 6);
+
+    // Subtitles (manual first, then original/popular languages for auto-captions)
+    const subtitles = [];
+    const seenLang = new Set();
+    const preferredOrder = [
+        info.language ? String(info.language).split(/[-_]/)[0].toLowerCase() : '',
+        'en', 'hi', 'es', 'fr', 'de', 'pt', 'ar', 'ja', 'ko', 'zh', 'ru', 'it', 'tr', 'id', 'bn', 'ur'
+    ].filter(Boolean);
+    const rankLang = (lang) => {
+        const base = String(lang || '').split(/[-_]/)[0].toLowerCase();
+        const exact = preferredOrder.indexOf(lang.toLowerCase());
+        if (exact !== -1) return exact;
+        const idx = preferredOrder.indexOf(base);
+        return idx !== -1 ? idx + 0.5 : 999;
+    };
+    const collectSubs = (dict, isAuto) => {
+        if (!dict || typeof dict !== 'object') return;
+        const entriesSorted = Object.entries(dict)
+            .filter(([lang]) => LANG_RE.test(lang) && !seenLang.has(lang))
+            .sort(([a], [b]) => rankLang(a) - rankLang(b));
+        for (const [lang, entries] of entriesSorted) {
+            if (isAuto && rankLang(lang) >= 999 && subtitles.length >= 6) continue;
+            const list = Array.isArray(entries) ? entries : [];
+            const preferred = list.find((e) => e.ext === 'vtt') || list.find((e) => e.ext === 'srt') || list[0];
+            if (!preferred) continue;
+            seenLang.add(lang);
+            subtitles.push({
+                lang,
+                name: isAuto ? `${lang} (auto)` : lang,
+                ext: preferred.ext === 'srt' ? 'srt' : 'vtt'
+            });
+            if (subtitles.length >= 10) break;
+        }
+    };
+    collectSubs(info.subtitles, false);
+    collectSubs(info.automatic_captions, true);
+
+    return {
+        title: info.title || 'Media Video',
+        thumbnail: info.thumbnail || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
+        uploader: info.uploader || info.channel || '',
+        extractor: info.extractor_key || info.extractor || '',
+        duration: Number(info.duration) || 0,
+        isLive: !!info.is_live,
+        formats: formats.length > 0 ? formats : [
+            { formatId: '', height: 1080, fps: 30, ext: 'mp4', hasAudio: false, label: '1080p' },
+            { formatId: '', height: 720, fps: 30, ext: 'mp4', hasAudio: false, label: '720p' },
+            { formatId: '', height: 480, fps: 30, ext: 'mp4', hasAudio: false, label: '480p' }
+        ],
+        audioFormats,
+        subtitles
+    };
+}
+
+function isDirectRedirectSafe(rawFormatUrl) {
+    if (!rawFormatUrl || typeof rawFormatUrl !== 'string') return false;
+    try {
+        const parsed = new URL(rawFormatUrl);
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+        if (parsed.pathname.toLowerCase().endsWith('.m3u8') || parsed.pathname.toLowerCase().endsWith('.mpd')) return false;
+        if (IP_LOCKED_HOST_PATTERNS.some((re) => re.test(parsed.hostname))) return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/* ======================== ROUTES ======================== */
+
+// GET /api/health
+app.get('/api/health', async (req, res) => {
+    const proxyAlive = await isProxyAlive();
+    res.json({
+        status: 'ok',
+        version: '2.0.0',
+        ytdlp: !!ytdlpPath,
+        ffmpeg: !!ffmpegPath,
+        warpProxy: proxyAlive,
+        cloudStorage: storage.isCloudEnabled(),
+        features: ['info', 'resolve', 'stream', 'subs', 'job'],
+        uptime: Math.round(process.uptime())
+    });
+});
+
+// GET /api/info
+app.get('/api/info', async (req, res) => {
+    const check = validateExternalUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+
+    const url = check.url;
+    const videoId = extractVideoId(url);
+    const cached = getCachedInfo(url);
+    if (cached) {
+        return res.json(cached.data);
+    }
+
+    if (ytdlpPath) {
+        const proxyAlive = await isProxyAlive();
+        const proxyUrl = getSelectedProxy(proxyAlive);
+        try {
+            const rawInfo = await fetchJsonWithYtdlp(url, proxyUrl);
+            const data = normalizeYtdlpInfo(rawInfo, videoId);
+            setCachedInfo(url, data, rawInfo);
+            return res.json(data);
+        } catch (err) {
+            logger.error(`yt-dlp info error (proxy=${!!proxyUrl}): ${err.message}`);
+            // Quick retry without proxy if proxy caused failure
+            if (proxyUrl) {
+                try {
+                    const rawInfo = await fetchJsonWithYtdlp(url, null);
+                    const data = normalizeYtdlpInfo(rawInfo, videoId);
+                    setCachedInfo(url, data, rawInfo);
+                    return res.json(data);
+                } catch (err2) {
+                    logger.error(`yt-dlp info retry error: ${err2.message}`);
+                }
+            }
+        }
+    }
+
+    // YouTube oEmbed fallback
+    if (videoId) {
+        try {
+            const oRes = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
+            if (oRes.ok) {
+                const oData = await oRes.json();
+                const fallback = {
+                    title: oData.title || 'YouTube Video',
+                    thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                    uploader: oData.author_name || '',
+                    extractor: 'YouTube',
+                    duration: 0,
+                    isLive: false,
+                    formats: [
+                        { formatId: '', height: 1080, fps: 30, ext: 'mp4', hasAudio: false, label: '1080p' },
+                        { formatId: '', height: 720, fps: 30, ext: 'mp4', hasAudio: false, label: '720p' },
+                        { formatId: '', height: 480, fps: 30, ext: 'mp4', hasAudio: false, label: '480p' },
+                        { formatId: '', height: 360, fps: 30, ext: 'mp4', hasAudio: false, label: '360p' }
+                    ],
+                    audioFormats: [],
+                    subtitles: []
+                };
+                return res.json(fallback);
+            }
+        } catch {}
+    }
+
+    return res.status(502).json({ error: 'Failed to extract media info. The link may be private, geo-restricted, or unsupported.' });
+});
+
+// GET /api/resolve — tries 1-hop Direct Redirect (saves 100% of server proxy bandwidth!)
+app.get('/api/resolve', async (req, res) => {
+    const check = validateExternalUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+
+    const format = ALLOWED_FORMATS.has(String(req.query.format || '').toLowerCase())
+        ? String(req.query.format).toLowerCase()
+        : 'mp4';
+    const quality = Number(req.query.quality) || 0;
+    const formatId = req.query.formatId && FORMAT_ID_RE.test(String(req.query.formatId)) ? String(req.query.formatId) : '';
+
+    let cached = getCachedInfo(check.url);
+    // Refresh cache on miss so 1-hop direct redirect isn't skipped after 5 min TTL
+    if (!cached && ytdlpPath && !AUDIO_FORMATS.has(format)) {
+        try {
+            const proxyAlive = await isProxyAlive();
+            const proxyUrl = getSelectedProxy(proxyAlive);
+            const rawInfo = await fetchJsonWithYtdlp(check.url, proxyUrl, 15_000);
+            const data = normalizeYtdlpInfo(rawInfo, extractVideoId(check.url));
+            setCachedInfo(check.url, data, rawInfo);
+            cached = { data, rawInfo };
+        } catch {
+            return res.json({ mode: 'stream' });
+        }
+    }
+    if (!cached || !cached.rawInfo || !Array.isArray(cached.rawInfo.formats)) {
+        return res.json({ mode: 'stream' });
+    }
+
+    // Only safe for direct muxed video or direct audio without transcoding
+    if (format === 'mp3' || format === 'wav' || format === 'flac') {
+        return res.json({ mode: 'stream' });
+    }
+
+    const candidates = cached.rawInfo.formats;
+    let match = null;
+    if (formatId) {
+        match = candidates.find((f) => String(f.format_id) === formatId);
+    }
+    if (!match && AUDIO_FORMATS.has(format)) {
+        match = candidates.find((f) => f.vcodec === 'none' && f.acodec !== 'none' && f.ext === format);
+    }
+    if (!match && !AUDIO_FORMATS.has(format)) {
+        const muxed = candidates
+            .filter((f) => f.vcodec !== 'none' && f.acodec !== 'none' && (!quality || (f.height || 0) <= quality))
+            .sort((a, b) => (b.height || 0) - (a.height || 0));
+        match = muxed[0] || null;
+    }
+
+    if (match && match.url && match.acodec !== 'none' && isDirectRedirectSafe(match.url)) {
+        const ext = match.ext || format;
+        const filename = `${sanitizeFilename(cached.data.title)}.${ext}`;
+        return res.json({
+            mode: 'redirect',
+            url: match.url,
+            filename,
+            ext
+        });
+    }
+
+    return res.json({ mode: 'stream' });
+});
+
+function formatFriendlyStreamError(rawErr, fallbackMsg) {
+    const text = String(rawErr || '');
+    if (/3436169992|HTTP Error 403|403: Forbidden/i.test(text)) {
+        return 'The source temporarily blocked this download (403). Please retry in a moment or enable WARP/proxy.';
+    }
+    if (/HTTP Error 429|Too Many Requests/i.test(text)) {
+        return 'Too many requests to the source right now. Please wait a minute and try again.';
+    }
+    if (/Sign in to confirm|bot/i.test(text)) {
+        return 'The source asked for sign-in / bot verification. Enable WARP proxy or cookies on the server.';
+    }
+    if (/Private video|Members-only/i.test(text)) {
+        return 'This video is private or members-only and cannot be downloaded.';
+    }
+    return text.split('\n').filter(Boolean).pop() || fallbackMsg;
+}
+
+// GET /api/stream — Zero-Disk Live RAM Tunnel (Cobalt-style: yt-dlp -> stdout -> HTTP response!)
+app.get('/api/stream', downloadLimiter, async (req, res) => {
+    const check = validateExternalUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+    if (!ytdlpPath) return res.status(503).json({ error: 'yt-dlp engine is unavailable on this server.' });
+
+    const format = ALLOWED_FORMATS.has(String(req.query.format || '').toLowerCase())
+        ? String(req.query.format).toLowerCase()
+        : 'mp4';
+    const isAudio = AUDIO_FORMATS.has(format);
+    const quality = Number(req.query.quality) || 0;
+    const formatId = req.query.formatId && FORMAT_ID_RE.test(String(req.query.formatId)) ? String(req.query.formatId) : '';
+    const audioBitrate = ALLOWED_BITRATES.has(String(req.query.audioBitrate || '')) ? String(req.query.audioBitrate) : '192k';
+    const startSec = Number(req.query.start) || 0;
+    const endSec = Number(req.query.end) || 0;
+    const title = sanitizeFilename(req.query.title || 'omniscient-media');
+    const filename = `${title}${quality && !isAudio ? '_' + quality + 'p' : ''}.${format}`;
+
+    const proxyAlive = await isProxyAlive();
+    const proxyUrl = getSelectedProxy(proxyAlive);
+
+    logger.info(`[Stream] ${format.toUpperCase()} ${quality ? quality + 'p' : 'audio'} proxy=${!!proxyUrl} url=${check.url}`);
+
+    let closed = false;
+    let currentYtdlp = null;
+    let currentFf = null;
+
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        killChildSafely(currentYtdlp);
+        killChildSafely(currentFf);
+    };
+    res.on('close', () => {
+        if (!res.writableEnded) cleanup();
+    });
+
+    const startHeaders = () => {
+        if (res.headersSent) return;
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('X-Omniscient-Mode', 'live-tunnel');
+        setContentDisposition(res, filename);
+    };
+
+    const runStreamAttempt = (useProxy, allowNoProxyFallback, useFormatId = true, allowTransientRetry = true) => {
+        if (closed) return;
+        const args = [
+            ...buildCommonYtdlpArgs(check.url, useProxy),
+            '--quiet', '--no-progress',
+            '--retries', '5',
+            '--fragment-retries', '5',
+            '--retry-sleep', 'linear=1::2'
+        ];
+
+        if (startSec > 0 || (endSec > startSec)) {
+            const s = startSec > 0 ? startSec : 0;
+            const e = endSec > s ? endSec : 'inf';
+            args.push('--download-sections', `*${s}-${e}`);
+        }
+
+        const effectiveFormatId = useFormatId ? formatId : '';
+        if (isAudio) {
+            const selector = effectiveFormatId
+                ? `${effectiveFormatId}/bestaudio[protocol^=http]/bestaudio/best`
+                : 'bestaudio[protocol^=http]/bestaudio/best';
+            args.push('-f', selector, '-o', '-', check.url);
+        } else {
+            let selector;
+            if (format === 'mp4') {
+                const h = quality ? `[height<=${quality}]` : '';
+                const baseFallback =
+                    `bestvideo[ext=mp4][protocol^=http]${h}+bestaudio[ext=m4a][protocol^=http]/` +
+                    `bestvideo[protocol^=http]${h}+bestaudio[protocol^=http]/` +
+                    `best[ext=mp4][protocol^=http]${h}/` +
+                    `bestvideo${h}+bestaudio/best${h}/best`;
+                selector = effectiveFormatId
+                    ? `${effectiveFormatId}+bestaudio[ext=m4a][protocol^=http]/${effectiveFormatId}+bestaudio[protocol^=http]/${baseFallback}`
+                    : baseFallback;
+            } else if (format === 'webm') {
+                const h = quality ? `[height<=${quality}]` : '';
+                const baseFallback =
+                    `bestvideo[ext=webm][protocol^=http]${h}+bestaudio[ext=webm][protocol^=http]/` +
+                    `bestvideo[protocol^=http]${h}+bestaudio[protocol^=http]/` +
+                    `best[ext=webm]${h}/bestvideo${h}+bestaudio/best${h}/best`;
+                selector = effectiveFormatId
+                    ? `${effectiveFormatId}+bestaudio[ext=webm][protocol^=http]/${baseFallback}`
+                    : baseFallback;
+            } else {
+                const h = quality ? `[height<=${quality}]` : '';
+                const baseFallback =
+                    `bestvideo[protocol^=http]${h}+bestaudio[protocol^=http]/` +
+                    `bestvideo${h}+bestaudio/best${h}/best`;
+                selector = effectiveFormatId
+                    ? `${effectiveFormatId}+bestaudio[protocol^=http]/${effectiveFormatId}+bestaudio/${baseFallback}`
+                    : baseFallback;
+            }
+            args.push('-f', selector, '--merge-output-format', format === 'webm' ? 'webm' : 'mkv', '-o', '-', check.url);
+        }
+
+        const needFfmpegPipe = !!ffmpegPath && (isAudio || format === 'mp4' || format === 'webm');
+        const ytdlpProc = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+        currentYtdlp = ytdlpProc;
+        activeChildren.add(ytdlpProc);
+        let ytdlpErr = '';
+        let ffErr = '';
+        let failureHandled = false;
+
+        ytdlpProc.stderr.on('data', (d) => {
+            if (ytdlpErr.length < 1500) ytdlpErr += d.toString();
+        });
+
+        const handlePreHeaderFailure = (fallbackMsg) => {
+            if (failureHandled || res.headersSent || closed) return;
+            failureHandled = true;
+            activeChildren.delete(ytdlpProc);
+            const combined = `${ytdlpErr}\n${ffErr}`.trim();
+
+            if (effectiveFormatId && /Requested format is not available/i.test(ytdlpErr)) {
+                logger.warn(`[Stream] formatId=${effectiveFormatId} rejected; retrying with resilient selector...`);
+                runStreamAttempt(useProxy, allowNoProxyFallback, false, allowTransientRetry);
+                return;
+            }
+            if (allowNoProxyFallback) {
+                logger.warn(`[Stream] Proxy attempt failed before headers; retrying direct...`);
+                runStreamAttempt(null, false, useFormatId, allowTransientRetry);
+                return;
+            }
+            // Retry once on transient HTTP 403 / AVERROR_HTTP_FORBIDDEN (3436169992)
+            if (allowTransientRetry && /3436169992|HTTP Error 403|403: Forbidden/i.test(combined)) {
+                logger.warn(`[Stream] Transient 403 detected; retrying once after 800ms...`);
+                killChildSafely(currentYtdlp);
+                killChildSafely(currentFf);
+                setTimeout(() => {
+                    if (!closed && !res.headersSent) runStreamAttempt(useProxy, false, false, false);
+                }, 800);
+                return;
+            }
+            logger.error(`[Stream] Failed: ${combined.slice(0, 300) || fallbackMsg}`);
+            res.status(502).json({ error: formatFriendlyStreamError(ytdlpErr || ffErr, fallbackMsg) });
+            cleanup();
+        };
+
+        if (needFfmpegPipe) {
+            const ffArgs = ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0'];
+            if (isAudio) {
+                ffArgs.push('-vn');
+                if (format === 'mp3') ffArgs.push('-c:a', 'libmp3lame', '-b:a', audioBitrate, '-f', 'mp3');
+                else if (format === 'm4a') ffArgs.push('-c:a', 'aac', '-b:a', audioBitrate, '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4');
+                else if (format === 'aac') ffArgs.push('-c:a', 'aac', '-b:a', audioBitrate, '-f', 'adts');
+                else if (format === 'opus') ffArgs.push('-c:a', 'libopus', '-b:a', audioBitrate, '-f', 'ogg');
+                else if (format === 'wav') ffArgs.push('-c:a', 'pcm_s16le', '-f', 'wav');
+                else if (format === 'flac') ffArgs.push('-c:a', 'flac', '-f', 'flac');
+            } else if (format === 'mp4') {
+                ffArgs.push('-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4');
+            } else if (format === 'webm') {
+                ffArgs.push('-c', 'copy', '-f', 'webm');
+            }
+            ffArgs.push('pipe:1');
+
+            const ffProc = spawn(ffmpegPath, ffArgs);
+            currentFf = ffProc;
+            activeChildren.add(ffProc);
+            ytdlpProc.stdout.pipe(ffProc.stdin);
+            ffProc.stdin.on('error', () => {});
+            ffProc.stderr.on('data', (d) => {
+                if (ffErr.length < 1500) ffErr += d.toString();
+            });
+
+            ffProc.stdout.on('data', (chunk) => {
+                if (closed) return;
+                startHeaders();
+                if (!res.write(chunk)) {
+                    ffProc.stdout.pause();
+                    res.once('drain', () => ffProc?.stdout?.resume());
+                }
+            });
+            ffProc.on('close', (code) => {
+                activeChildren.delete(ffProc);
+                if (!res.headersSent && !closed) {
+                    return handlePreHeaderFailure(`Stream failed (ffmpeg exit ${code})`);
+                }
+                if (!res.writableEnded) res.end();
+            });
+            ffProc.on('error', (err) => {
+                activeChildren.delete(ffProc);
+                logger.error(`[Stream] ffmpeg error: ${err.message}`);
+                if (!res.headersSent && !closed) res.status(500).json({ error: 'Stream processor error' });
+                cleanup();
+            });
+        } else {
+            ytdlpProc.stdout.on('data', (chunk) => {
+                if (closed) return;
+                startHeaders();
+                if (!res.write(chunk)) {
+                    ytdlpProc.stdout.pause();
+                    res.once('drain', () => ytdlpProc?.stdout?.resume());
+                }
+            });
+            ytdlpProc.on('close', (code) => {
+                activeChildren.delete(ytdlpProc);
+                if (!res.headersSent && !closed) {
+                    return handlePreHeaderFailure(`Stream failed (yt-dlp exit ${code})`);
+                }
+                if (!res.writableEnded) res.end();
+            });
+        }
+
+        ytdlpProc.on('error', (err) => {
+            activeChildren.delete(ytdlpProc);
+            logger.error(`[Stream] yt-dlp spawn error: ${err.message}`);
+            if (!res.headersSent && !closed) res.status(500).json({ error: 'Failed to launch yt-dlp' });
+            cleanup();
+        });
+    };
+
+    runStreamAttempt(proxyUrl, !!proxyUrl);
+});
+
+// GET /api/subs — streams a single subtitle track (.vtt / .srt) from temporary OS directory
+app.get('/api/subs', downloadLimiter, async (req, res) => {
+    const check = validateExternalUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+    if (!ytdlpPath) return res.status(503).json({ error: 'yt-dlp unavailable' });
+
+    const lang = LANG_RE.test(String(req.query.lang || '')) ? String(req.query.lang) : 'en';
+    const ext = req.query.ext === 'srt' ? 'srt' : 'vtt';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-sub-'));
+    const proxyAlive = await isProxyAlive();
+    const proxyUrl = getSelectedProxy(proxyAlive);
+
+    const args = [
+        ...buildCommonYtdlpArgs(check.url, proxyUrl),
+        '--skip-download',
+        '--write-subs',
+        '--write-auto-subs',
+        '--sub-langs', lang,
+        '--sub-format', ext,
+        '--convert-subs', ext,
+        '-o', path.join(tmpDir, 'sub.%(ext)s'),
+        check.url
+    ];
+
+    const cleanup = () => fs.rm(tmpDir, { recursive: true, force: true }, () => {});
+    const child = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+    activeChildren.add(child);
+    let subErr = '';
+    child.stderr.on('data', (d) => {
+        if (subErr.length < 1500) subErr += d.toString();
+    });
+    const timer = setTimeout(() => killChildSafely(child), 25_000);
+
+    child.on('close', () => {
+        clearTimeout(timer);
+        activeChildren.delete(child);
+        try {
+            const files = fs.readdirSync(tmpDir);
+            const subFile = files.find((f) => f.endsWith(`.${ext}`) || f.endsWith('.vtt') || f.endsWith('.srt'));
+            if (!subFile) {
+                cleanup();
+                if (/429|Too Many Requests/i.test(subErr)) {
+                    return res.status(429).json({ error: 'Subtitles are temporarily rate-limited by this site. Please try again shortly.' });
+                }
+                return res.status(404).json({ error: 'Subtitle track not found.' });
+            }
+            const content = fs.readFileSync(path.join(tmpDir, subFile), 'utf8');
+            cleanup();
+            res.setHeader('Content-Type', ext === 'vtt' ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8');
+            setContentDisposition(res, `subtitle_${lang}.${ext}`);
+            return res.send(content);
+        } catch (err) {
+            cleanup();
+            return res.status(500).json({ error: err.message });
+        }
+    });
+    child.on('error', () => {
+        clearTimeout(timer);
+        cleanup();
+        return res.status(500).json({ error: 'Failed to fetch subtitle' });
+    });
+});
+
+/* ======================== LEGACY SSE JOB FALLBACK ======================== */
+function sendProgress(jobId, data) {
+    const client = progressClients.get(jobId);
+    if (client) client.write(`data: ${JSON.stringify(data)}\n\n`);
+}
+
+function runYtdlpJob(args, jobId) {
     return new Promise((resolve, reject) => {
         if (!ytdlpPath) return reject(new Error('yt-dlp binary not found'));
-
         const child = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
         let stderrBuffer = '';
-
         child.stdout.on('data', (data) => {
-            const text = data.toString();
-            const lines = text.split('\n');
-            for (const line of lines) {
-                // Parse download progress
+            for (const line of data.toString().split('\n')) {
                 const match = line.match(/\[download\]\s+([\d.]+)%/);
                 if (match) {
-                    const percent = parseFloat(match[1]);
                     const sizeMatch = line.match(/of\s+(~?\s*[\d.]+\s*\w+)/);
                     const speedMatch = line.match(/at\s+([\d.]+\s*\w+\/s)/);
                     const etaMatch = line.match(/ETA\s+([\d:]+)/);
-
                     sendProgress(jobId, {
                         type: 'progress',
-                        percent: percent,
+                        percent: parseFloat(match[1]),
                         totalSize: sizeMatch ? sizeMatch[1] : 'Calculating...',
                         speed: speedMatch ? speedMatch[1] : 'Processing...',
                         eta: etaMatch ? etaMatch[1] : null
@@ -319,378 +981,153 @@ function runYtdlp(url, args, jobId) {
                 }
             }
         });
-
-        child.stderr.on('data', (data) => {
-            stderrBuffer += data.toString();
-        });
-
+        child.stderr.on('data', (data) => { stderrBuffer += data.toString(); });
         child.on('close', (code) => {
-            if (code === 0) {
-                resolve();
-            } else {
-                // Extract the most useful error line from stderr
-                const lines = stderrBuffer.split('\n').filter(l => l.trim());
-                const errorLine = lines.find(l =>
-                    l.includes('ERROR') || l.includes('error') || l.includes('Unable') || l.includes('Sign in')
-                ) || lines[lines.length - 1] || `yt-dlp exited with code ${code}`;
-                logger.error(`[Job ${jobId}] yt-dlp stderr: ${stderrBuffer.slice(0, 500)}`);
-                reject(new Error(errorLine));
+            if (code === 0) resolve();
+            else {
+                const lines = stderrBuffer.split('\n').filter((l) => l.trim());
+                reject(new Error(lines.find((l) => /ERROR|Unable|Sign in/i.test(l)) || `yt-dlp exit ${code}`));
             }
         });
-
-        child.on('error', (err) => {
-            reject(new Error(`Failed to spawn yt-dlp: ${err.message}`));
-        });
+        child.on('error', (err) => reject(err));
     });
 }
 
-// SSE Endpoint
 app.get('/api/progress', (req, res) => {
     const { id } = req.query;
     if (!id) return res.status(400).json({ error: 'Job ID required' });
-
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
-
     progressClients.set(id, res);
-    logger.info(`SSE client connected. Job ID: ${id}`);
-
     res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
-
-    const heartbeat = setInterval(() => {
-        res.write(': ping\n\n');
-    }, 15000);
-
+    const heartbeat = setInterval(() => res.write(': ping\n\n'), 15_000);
     req.on('close', () => {
         clearInterval(heartbeat);
         progressClients.delete(id);
     });
 });
 
-function sendProgress(jobId, data) {
-    const client = progressClients.get(jobId);
-    if (client) {
-        client.write(`data: ${JSON.stringify(data)}\n\n`);
-    }
-}
+app.get('/api/download', downloadLimiter, async (req, res) => {
+    const check = validateExternalUrl(req.query.url);
+    const { jobId } = req.query;
+    if (!check.ok || !jobId) return res.status(400).json({ error: check.error || 'jobId is required' });
 
-// GET /api/health — simple health check endpoint
-app.get('/api/health', async (req, res) => {
-    const proxyAlive = await isProxyAlive();
-    res.json({
-        status: 'ok',
-        ytdlp: !!ytdlpPath,
-        ffmpeg: ffmpegPath,
-        warpProxy: proxyAlive,
-        uptime: process.uptime()
-    });
-});
-
-// GET /api/info
-app.get('/api/info', async (req, res) => {
-    let { url } = req.query;
-    if (!url) return res.status(400).json({ error: 'URL is required' });
-    const videoId = extractVideoId(url);
-    url = normalizeUrl(url);
-
-    if (youtubedl) {
-        try {
-            const proxyAlive = await isProxyAlive();
-
-            const baseOptions = {
-                dumpSingleJson: true,
-                noWarnings: true,
-                noCheckCertificates: true,
-                preferFreeFormats: true,
-                geoBypass: true,
-                addHeader: [
-                    'referer:https://www.youtube.com/',
-                    'user-agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-                ]
-            };
-
-            // Only use WARP proxy if it's actually running
-            if (proxyAlive) {
-                baseOptions.proxy = 'socks5://127.0.0.1:4001';
-            }
-
-            // Use modern player clients that YouTube hasn't blocked
-            if (url.includes('youtube.com') || url.includes('youtu.be')) {
-                baseOptions.extractorArgs = 'youtube:player_client=web,default';
-            }
-
-            const info = await youtubedl(url, baseOptions);
-            const specificResolutions = [4320, 2160, 1440, 1080, 720, 480, 360];
-            let formats = [];
-
-            if (info && info.formats && Array.isArray(info.formats)) {
-                info.formats.forEach(format => {
-                    if (format.vcodec !== 'none' && format.height) {
-                        if (!formats.includes(format.height)) formats.push(format.height);
-                    }
-                });
-            }
-
-            formats = formats.filter(h => specificResolutions.includes(h) || h > 360).sort((a, b) => b - a);
-            formats = [...new Set(formats)];
-            if (formats.length === 0) formats = [1080, 720, 480, 360];
-
-            let defaultTitle = info.title || 'Media Content';
-            let defaultThumb = info.thumbnail || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : 'https://images.unsplash.com/photo-1611162617474-5b21e879e113?q=80&w=600');
-
-            return res.json({
-                title: defaultTitle,
-                thumbnail: defaultThumb,
-                duration: info.duration || 0,
-                formats: formats.map(h => ({ height: h, filesize: null }))
-            });
-
-        } catch (error) {
-            logger.error(`yt-dlp info error: ${error.message}`);
-        }
-    }
-
-    // Fallback oEmbed info
-    try {
-        if (videoId) {
-            const oRes = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
-            if (oRes.ok) {
-                const oData = await oRes.json();
-                return res.json({
-                    title: oData.title || 'Media Video',
-                    thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-                    duration: 0,
-                    formats: [{ height: 1080 }, { height: 720 }, { height: 480 }, { height: 360 }]
-                });
-            }
-        } else {
-            return res.json({
-                title: 'Media Video',
-                thumbnail: 'https://images.unsplash.com/photo-1611162617474-5b21e879e113?q=80&w=600',
-                duration: 0,
-                formats: [{ height: 1080 }, { height: 720 }, { height: 480 }, { height: 360 }]
-            });
-        }
-    } catch (e) {}
-
-    res.status(500).json({ error: 'Failed to fetch video info. Please check the URL and try again.' });
-});
-
-// GET /api/download
-app.get('/api/download', async (req, res) => {
-    let { url, quality, jobId, format } = req.query;
-    if (!url || !jobId) return res.status(400).json({ error: 'URL and jobId are required' });
-
-    format = format === 'mp3' ? 'mp3' : 'mp4';
-    url = normalizeUrl(url);
-    const videoId = extractVideoId(url);
-
-    logger.info(`[Job ${jobId}] Download request. Format: ${format}, Quality: ${quality || 'audio'}, URL: ${url}`);
-
+    const format = req.query.format === 'mp3' ? 'mp3' : 'mp4';
+    const quality = Number(req.query.quality) || 0;
     const tempId = crypto.randomBytes(8).toString('hex');
     const downloadsDir = path.join(__dirname, 'downloads');
+    fs.mkdirSync(downloadsDir, { recursive: true });
 
-    if (!fs.existsSync(downloadsDir)) {
-        fs.mkdirSync(downloadsDir, { recursive: true });
-    }
-
-    res.json({ success: true, message: 'Download initiated successfully' });
+    res.json({ success: true, message: 'Download initiated' });
 
     try {
-        // TIER 0: Direct Download Engines (Cobalt & VKR API)
-        sendProgress(jobId, { type: 'progress', percent: 5, totalSize: 'Connecting to download engines...', speed: 'Initializing', eta: null });
-
-        let directResult = await fetchFromCobaltApi(url, quality, format);
-        if (!directResult) {
-            directResult = await fetchFromVKRApi(url, quality, format);
+        const proxyAlive = await isProxyAlive();
+        const proxyUrl = getSelectedProxy(proxyAlive);
+        const args = [
+            ...buildCommonYtdlpArgs(check.url, proxyUrl),
+            '--retries', '8',
+            '--fragment-retries', '8',
+            '--concurrent-fragments', '8',
+            '--newline'
+        ];
+        if (format === 'mp3') {
+            args.push('--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0', '-o', path.join(downloadsDir, `${tempId}---%(title)s.%(ext)s`));
+        } else {
+            const fmtSel = quality ? `bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}]/best` : 'bestvideo+bestaudio/best';
+            args.push('--format', fmtSel, '--merge-output-format', 'mp4', '-o', path.join(downloadsDir, `${tempId}---%(title)s_(${quality || 'HD'}p).%(ext)s`));
         }
+        args.push(check.url);
 
-        if (directResult && directResult.url) {
-            if (directResult.type === 'tunnel') {
-                sendProgress(jobId, { type: 'progress', percent: 20, totalSize: 'Streaming media...', speed: 'High Speed', eta: null });
-                const sanitizedTitle = (directResult.filename || `video_${quality}`).replace(/[/\\?%*:|"<>]/g, '_');
-                const finalFilename = `${tempId}---${sanitizedTitle}`;
-                const finalPath = path.join(downloadsDir, finalFilename);
+        await runYtdlpJob(args, jobId);
+        const files = fs.readdirSync(downloadsDir);
+        const downloadedFile = files.find((f) => f.startsWith(`${tempId}---`));
+        if (!downloadedFile) throw new Error('Download completed but output file was not found.');
 
-                await downloadStreamToFile(directResult.url, finalPath);
+        const localPath = path.join(downloadsDir, downloadedFile);
+        const downloadName = downloadedFile.replace(/^[a-f0-9]+---/, '');
 
-                const downloadName = finalFilename.replace(`${tempId}---`, '');
-                activeJobs.set(tempId, { s3Key: null, filename: downloadName, localPath: finalPath });
-                sendProgress(jobId, { type: 'ready', filename: downloadName, tempId: tempId });
-                logger.info(`[Job ${jobId}] ✅ Direct tunnel download SUCCESS`);
-                return;
-            } else {
-                sendProgress(jobId, {
-                    type: 'ready',
-                    directUrl: directResult.url,
-                    filename: directResult.filename || `video_${quality || 'HD'}.${format}`
-                });
-                logger.info(`[Job ${jobId}] ✅ Direct redirect download SUCCESS`);
-                return;
-            }
+        if (storage.isCloudEnabled()) {
+            const s3Key = `downloads/${tempId}/${downloadName}`;
+            await storage.uploadFile(localPath, s3Key);
+            try { fs.unlinkSync(localPath); } catch {}
+            activeJobs.set(tempId, { s3Key, filename: downloadName, localPath: null });
+        } else {
+            activeJobs.set(tempId, { s3Key: null, filename: downloadName, localPath });
         }
-
-        // TIER 1: yt-dlp Core Engine (with WARP proxy if available)
-        if (ytdlpPath) {
-            const proxyAlive = await isProxyAlive();
-            sendProgress(jobId, {
-                type: 'progress',
-                percent: 15,
-                totalSize: proxyAlive ? 'Connecting via Cloudflare WARP...' : 'Connecting to yt-dlp engine...',
-                speed: 'Dedicated Engine',
-                eta: null
-            });
-
-            const args = [url];
-
-            // Core flags
-            args.push('--no-check-certificates');
-            args.push('--no-warnings');
-            args.push('--geo-bypass');
-            args.push('--retries', '10');
-            args.push('--fragment-retries', '10');
-            args.push('--concurrent-fragments', '8');
-            args.push('--buffer-size', '2M');
-            args.push('--http-chunk-size', '10M');
-            args.push('--newline');
-            args.push('--no-playlist');
-
-            // Updated player client — 'web,default' works as of mid-2026
-            // mweb and android_vr are blocked by YouTube
-            args.push('--extractor-args', 'youtube:player_client=web,default');
-
-            // Headers
-            args.push('--add-header', 'referer:https://www.youtube.com/');
-            args.push('--add-header', 'user-agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
-
-            // Only use WARP proxy if it's actually alive
-            if (proxyAlive) {
-                args.push('--proxy', 'socks5://127.0.0.1:4001');
-            }
-
-            // ffmpeg location
-            if (ffmpegPath !== 'ffmpeg') {
-                args.push('--ffmpeg-location', ffmpegPath);
-            }
-
-            // Format-specific flags
-            if (format === 'mp3') {
-                const outputPath = path.join(downloadsDir, `${tempId}---%(title)s.%(ext)s`);
-                args.push('--extract-audio');
-                args.push('--audio-format', 'mp3');
-                args.push('--audio-quality', '0');
-                args.push('--output', outputPath);
-            } else {
-                const outputPath = path.join(downloadsDir, `${tempId}---%(title)s_(${quality}p).%(ext)s`);
-                let formatOption = 'bestvideo+bestaudio/best';
-                if (quality) {
-                    formatOption = `bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}]/best`;
-                }
-                args.push('--format', formatOption);
-                args.push('--merge-output-format', 'mp4');
-                args.push('--output', outputPath);
-            }
-
-            // Run yt-dlp with proper stderr capture
-            await runYtdlp(url, args, jobId);
-
-            const files = fs.readdirSync(downloadsDir);
-            const downloadedFile = files.find(f => f.startsWith(`${tempId}---`));
-
-            if (downloadedFile) {
-                const localPath = path.join(downloadsDir, downloadedFile);
-                const downloadName = downloadedFile.replace(`${tempId}---`, '');
-
-                activeJobs.set(tempId, { s3Key: null, filename: downloadName, localPath: localPath });
-                sendProgress(jobId, { type: 'ready', filename: downloadName, tempId: tempId });
-                logger.info(`[Job ${jobId}] ✅ yt-dlp Download SUCCESS: ${downloadName}`);
-                return;
-            }
-
-            // If yt-dlp succeeded (exit 0) but no file found — retry without proxy
-            if (proxyAlive) {
-                logger.warn(`[Job ${jobId}] yt-dlp exit 0 but no file found, retrying without proxy...`);
-                const argsNoProxy = args.filter(a => a !== '--proxy' && a !== 'socks5://127.0.0.1:4001');
-                const tempId2 = crypto.randomBytes(8).toString('hex');
-                const argsRetry = argsNoProxy.map(a => a.replace(tempId, tempId2));
-
-                await runYtdlp(url, argsRetry, jobId);
-
-                const files2 = fs.readdirSync(downloadsDir);
-                const downloadedFile2 = files2.find(f => f.startsWith(`${tempId2}---`));
-                if (downloadedFile2) {
-                    const localPath2 = path.join(downloadsDir, downloadedFile2);
-                    const downloadName2 = downloadedFile2.replace(`${tempId2}---`, '');
-                    activeJobs.set(tempId2, { s3Key: null, filename: downloadName2, localPath: localPath2 });
-                    sendProgress(jobId, { type: 'ready', filename: downloadName2, tempId: tempId2 });
-                    logger.info(`[Job ${jobId}] ✅ yt-dlp (no-proxy retry) SUCCESS: ${downloadName2}`);
-                    return;
-                }
-            }
-        }
-
-        throw new Error('All download engines failed. The video may be restricted or unavailable in this region.');
-
+        sendProgress(jobId, { type: 'ready', filename: downloadName, tempId });
     } catch (err) {
-        logger.error(`[Job ${jobId}] ❌ Download failed: ${err.message}`);
-        sendProgress(jobId, { type: 'error', message: err.message || 'Failed to download video.' });
+        logger.error(`[Job ${jobId}] failed: ${err.message}`);
+        sendProgress(jobId, { type: 'error', message: err.message });
     }
 });
 
-// GET /api/serve
 app.get('/api/serve', async (req, res) => {
     const { tempId, filename } = req.query;
-    if (!tempId) return res.status(400).json({ error: 'tempId is required' });
+    const jobMeta = tempId ? activeJobs.get(tempId) : null;
+    if (!jobMeta) return res.status(404).json({ error: 'File expired or not found.' });
+    const displayName = sanitizeFilename(filename || jobMeta.filename || 'download.mp4');
 
-    const jobMeta = activeJobs.get(tempId);
-    if (!jobMeta || !jobMeta.localPath || !fs.existsSync(jobMeta.localPath)) {
-        return res.status(404).json({ error: 'File expired or not found.' });
+    if (jobMeta.s3Key) {
+        try {
+            const stream = await storage.downloadStream(jobMeta.s3Key);
+            res.setHeader('Content-Type', 'application/octet-stream');
+            setContentDisposition(res, displayName);
+            stream.pipe(res);
+            stream.on('end', async () => {
+                if (process.env.DELETE_FROM_CLOUD_AFTER_DOWNLOAD === 'true') {
+                    try { await storage.deleteFile(jobMeta.s3Key); } catch {}
+                }
+                activeJobs.delete(tempId);
+            });
+            return;
+        } catch (err) {
+            logger.error(`Cloud serve error: ${err.message}`);
+            return res.status(500).json({ error: 'Failed to stream from cloud storage' });
+        }
     }
 
-    const displayName = filename || jobMeta.filename || 'download.mp4';
-    const stat = fs.statSync(jobMeta.localPath);
-
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Length', stat.size);
-
-    res.download(jobMeta.localPath, displayName, (err) => {
-        if (err && err.code !== 'ECONNRESET' && err.message !== 'Request aborted' && !res.headersSent) {
-            logger.error(`Error serving file ${tempId}: ${err.message}`);
-        }
+    if (!jobMeta.localPath || !fs.existsSync(jobMeta.localPath)) {
+        return res.status(404).json({ error: 'Local file expired or not found.' });
+    }
+    res.download(jobMeta.localPath, displayName, () => {
         setTimeout(() => {
-            try {
-                if (fs.existsSync(jobMeta.localPath)) fs.unlinkSync(jobMeta.localPath);
-                activeJobs.delete(tempId);
-            } catch (e) {}
-        }, 30000);
+            try { if (fs.existsSync(jobMeta.localPath)) fs.unlinkSync(jobMeta.localPath); } catch {}
+            activeJobs.delete(tempId);
+        }, 30_000).unref?.();
     });
 });
 
-// Cleanup stale download files (older than 30 minutes)
-function cleanupStaleFiles() {
-    const downloadsDir = path.join(__dirname, 'downloads');
-    if (!fs.existsSync(downloadsDir)) return;
+// Cleanup stale local fallback files older than 30 min
+setInterval(() => {
+    const dir = path.join(__dirname, 'downloads');
+    if (!fs.existsSync(dir)) return;
     const now = Date.now();
     try {
-        const files = fs.readdirSync(downloadsDir);
-        for (const f of files) {
+        for (const f of fs.readdirSync(dir)) {
             if (f === '.gitkeep') continue;
-            const fp = path.join(downloadsDir, f);
+            const fp = path.join(dir, f);
             try {
-                const stat = fs.statSync(fp);
-                if (now - stat.mtimeMs > 30 * 60 * 1000) {
-                    fs.unlinkSync(fp);
-                    logger.info(`Cleaned up stale file: ${f}`);
-                }
-            } catch (e) {}
+                if (now - fs.statSync(fp).mtimeMs > 30 * 60 * 1000) fs.unlinkSync(fp);
+            } catch {}
         }
-    } catch (e) {}
-}
-setInterval(cleanupStaleFiles, 10 * 60 * 1000); // Every 10 minutes
+    } catch {}
+}, 10 * 60 * 1000).unref?.();
 
-app.listen(PORT, () => {
-    logger.info(`Server running on port ${PORT}`);
+const server = app.listen(PORT, () => {
+    logger.info(`Omniscient Smart Bridge v2 listening on port ${PORT}`);
+    updateYtdlpAsync();
 });
+
+const shutdown = (sig) => {
+    logger.info(`Received ${sig}, closing server and ${activeChildren.size} child process(es)...`);
+    for (const child of activeChildren) {
+        killChildSafely(child);
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 4000).unref?.();
+};
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

@@ -2,108 +2,585 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Omniscient All-in-One Video & Audio Downloader</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
-    <link rel="stylesheet" href="style.css?v=3">
-    <!-- FontAwesome for icons -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0a0a0f">
+    <meta name="description" content="Download videos, reels, live streams, and audio — or convert files right on your device. Fast, private, and free.">
+    <title>Omniscient Downloader — Video &amp; Audio Downloader</title>
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ff2a5f'/%3E%3Cstop offset='1' stop-color='%238a2be2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='%230a0a0f'/%3E%3Cpath d='M50 22v40m0 0-16-16m16 16 16-16M26 76h48' stroke='url(%23g)' stroke-width='9' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="styles/main.css">
 </head>
 <body>
-    <div class="circles">
+    <!-- Ambient Background -->
+    <div class="circles" aria-hidden="true">
         <div class="circle circle-1"></div>
         <div class="circle circle-2"></div>
         <div class="circle circle-3"></div>
     </div>
+    <div class="grid-overlay" aria-hidden="true"></div>
+
+    <!-- Global Drag & Drop Overlay -->
+    <div id="globalDropOverlay" class="global-drop-overlay hidden" aria-hidden="true">
+        <div class="dropzone-icon" data-icon="upload" data-icon-size="28"></div>
+        <h2>Drop Your File Here</h2>
+        <p style="color: var(--text-muted);">Everything stays on your device — nothing is uploaded.</p>
+    </div>
+
+    <!-- Top Bar -->
+    <header class="topbar">
+        <button type="button" id="engineStatusPill" class="status-pill is-checking" title="Connection status — click for settings">
+            <span class="status-dot"></span>
+            <span id="engineStatusText">Checking…</span>
+        </button>
+
+        <div class="topbar-actions">
+            <button type="button" id="openHistoryBtn" class="icon-btn" title="Download History">
+                <span data-icon="history" data-icon-size="16"></span>
+                <span class="btn-label">History</span>
+            </button>
+            <button type="button" id="openSettingsBtn" class="icon-btn" title="Settings">
+                <span data-icon="settings" data-icon-size="16"></span>
+                <span class="btn-label">Settings</span>
+            </button>
+        </div>
+    </header>
 
     <main class="container">
-        <header class="header">
+        <!-- Brand Header -->
+        <section class="header">
             <h1 class="logo">
-                <i class="fa-solid fa-cloud-arrow-down gradient-text"></i>
-                <span class="gradient-text">Omniscient</span> All-in-One
+                <span class="logo-icon" data-icon="cloudDown" data-icon-size="26"></span>
+                <span><span class="gradient-text">Omniscient</span> Downloader</span>
             </h1>
-            <p class="subtitle">Download videos, reels, shorts & audio from <b>YouTube, Instagram, TikTok, Snapchat, Twitter/X, Facebook</b> & 1000+ sites.<br>Ultra-fast, high quality, 100% free.</p>
-        </header>
-
-        <section class="search-section">
-            <form id="fetchForm" class="search-box">
-                <i class="fa-solid fa-link search-icon"></i>
-                <input type="url" id="urlInput" placeholder="Paste link from YouTube, Instagram, TikTok, Snapchat, Twitter/X, Facebook..." required autocomplete="off">
-                <button type="submit" id="fetchBtn">
-                    <span class="btn-text">Search</span>
-                    <i class="fa-solid fa-arrow-right"></i>
-                </button>
-            </form>
-
-            <div class="platform-badges">
-                <a href="https://www.youtube.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-youtube color-yt"></i> YouTube</a>
-                <a href="https://www.instagram.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-instagram color-ig"></i> Instagram</a>
-                <a href="https://www.tiktok.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-tiktok color-tt"></i> TikTok</a>
-                <a href="https://www.snapchat.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-snapchat color-sc"></i> Snapchat</a>
-                <a href="https://x.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-x-twitter color-tw"></i> X / Twitter</a>
-                <a href="https://www.facebook.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-facebook color-fb"></i> Facebook</a>
-                <a href="https://www.reddit.com" target="_blank" rel="noopener noreferrer" class="badge"><i class="fa-brands fa-reddit color-rd"></i> Reddit</a>
-            </div>
-
-            <div id="loading" class="loading hidden">
-                <div class="spinner"></div>
-                <p>Analyzing media link...</p>
-            </div>
-            <div id="errorMessage" class="error-message hidden"></div>
+            <p class="subtitle">
+                Download videos, reels, live streams &amp; audio from <b>YouTube, Instagram, TikTok, X</b> &amp; more — or convert your own files right on your device.
+            </p>
         </section>
 
-        <section id="resultSection" class="result-section hidden">
-            <div class="card glass">
-                <div class="video-preview">
-                    <img id="videoThumb" src="" alt="Video Thumbnail">
+        <!-- Mode Switcher -->
+        <nav class="mode-tabs" role="tablist" aria-label="Tools">
+            <button type="button" class="mode-tab active" role="tab" aria-selected="true" data-tab="fetch">
+                <span data-icon="download" data-icon-size="16"></span> Download
+            </button>
+            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-tab="convert">
+                <span data-icon="scissors" data-icon-size="16"></span> Convert
+            </button>
+            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-tab="live">
+                <span data-icon="radio" data-icon-size="16"></span> Live
+            </button>
+            <button type="button" class="mode-tab" role="tab" aria-selected="false" data-tab="queue">
+                <span data-icon="layers" data-icon-size="16"></span> Queue
+                <span id="queueTabBadge" class="tab-count hidden">0</span>
+            </button>
+        </nav>
+
+        <!-- Cross-Tab Live Activity Strip (shown when downloading or recording in background) -->
+        <div id="activityBar" class="activity-bar hidden">
+            <button type="button" id="activityJumpBtn" class="activity-main">
+                <span id="activityDot" class="status-dot"></span>
+                <span id="activityText">Active task running…</span>
+            </button>
+            <button type="button" id="activityActionBtn" class="secondary-btn activity-action hidden">Stop</button>
+        </div>
+
+        <!-- ==================== TAB 1: DOWNLOAD ==================== -->
+        <section id="tab-fetch" class="tab-panel" role="tabpanel">
+            <div class="search-section">
+                <form id="fetchForm" class="search-box" novalidate>
+                    <span class="search-icon" data-icon="link" data-icon-size="18"></span>
+                    <input
+                        type="url"
+                        id="urlInput"
+                        placeholder="Paste a video, reel, audio, or stream link…"
+                        autocomplete="off"
+                        spellcheck="false"
+                    >
+                    <span id="inputDetectChip" class="input-chip hidden"></span>
+                    <button type="button" id="clearUrlBtn" class="mini-action hidden" title="Clear link" aria-label="Clear link">
+                        <span data-icon="x" data-icon-size="15"></span>
+                    </button>
+                    <button type="button" id="pasteUrlBtn" class="mini-action" title="Paste link" aria-label="Paste link">
+                        <span data-icon="clipboard" data-icon-size="15"></span>
+                    </button>
+                    <button type="submit" id="fetchBtn" class="primary-gradient-btn">
+                        <span>Search</span>
+                        <span data-icon="arrowRight" data-icon-size="16"></span>
+                    </button>
+                </form>
+
+                <div class="platform-badges" aria-label="Supported platforms">
+                    <span class="badge"><span class="badge-dot" style="background:#ff2e2e;"></span>YouTube</span>
+                    <span class="badge"><span class="badge-dot" style="background:#e1306c;"></span>Instagram</span>
+                    <span class="badge"><span class="badge-dot" style="background:#00f2fe;"></span>TikTok</span>
+                    <span class="badge"><span class="badge-dot" style="background:#1da1f2;"></span>X / Twitter</span>
+                    <span class="badge"><span class="badge-dot" style="background:#1877f2;"></span>Facebook</span>
+                    <span class="badge"><span class="badge-dot" style="background:#ff4500;"></span>Reddit</span>
+                    <span class="badge"><span class="badge-dot" style="background:#10b981;"></span>Live Streams</span>
+                    <span class="badge"><span class="badge-dot" style="background:#a855f7;"></span>MP4 / MP3</span>
                 </div>
-                <div class="video-info">
-                    <h2 id="videoTitle">Video Title Loading...</h2>
-                    <p id="videoDuration" class="meta-info"><i class="fa-regular fa-clock"></i> <span>00:00</span></p>
-                    <div class="download-controls">
-                        <div class="select-wrapper format-wrapper">
-                            <select id="formatSelect">
-                                <option value="mp4">Video (MP4)</option>
-                                <option value="mp3">Audio (MP3)</option>
-                            </select>
-                            <i class="fa-solid fa-chevron-down select-icon"></i>
+
+                <div id="fetchLoading" class="loading-bar hidden">
+                    <div class="spinner"></div>
+                    <span id="fetchLoadingText">Checking your link…</span>
+                </div>
+
+                <div id="fetchError" class="error-banner hidden" role="alert">
+                    <span data-icon="alert" data-icon-size="18" style="flex-shrink:0; margin-top:1px;"></span>
+                    <span id="fetchErrorText"></span>
+                </div>
+            </div>
+
+            <!-- Result Card -->
+            <div id="resultCard" class="glass-card result-card hidden">
+                <div class="result-top">
+                    <div class="preview-box" id="previewBox">
+                        <img id="resultThumb" class="hidden" alt="Thumbnail" referrerpolicy="no-referrer">
+                        <video id="resultVideo" class="hidden" controls preload="metadata" playsinline></video>
+                        <div id="previewPlaceholder" class="preview-placeholder">
+                            <span data-icon="film" data-icon-size="30"></span>
+                            <span id="previewPlaceholderText">Ready to download</span>
+                        </div>
+                        <span id="resultEngineBadge" class="preview-engine-badge">READY</span>
+                        <span id="resultDurationBadge" class="preview-duration hidden">00:00</span>
+                    </div>
+
+                    <div class="result-meta">
+                        <h2 id="resultTitle">Video Title</h2>
+                        <div class="meta-row" id="resultMetaRow"></div>
+
+                        <div class="sub-mode-toggle" role="group" aria-label="Download type">
+                            <button type="button" class="sub-mode-btn active" data-output-kind="video">Video</button>
+                            <button type="button" class="sub-mode-btn" data-output-kind="audio">Audio Only</button>
                         </div>
 
-                        <div class="select-wrapper quality-wrapper" id="qualityWrapper">
-                            <select id="qualitySelect">
-                                <option value="" disabled selected>Select Quality</option>
-                                <!-- Formats injected by JS -->
-                            </select>
-                            <i class="fa-solid fa-chevron-down select-icon"></i>
+                        <div style="margin-top: 1rem;">
+                            <div class="section-label">
+                                <span id="variantLabel">Choose Quality</span>
+                                <span id="variantHint" style="text-transform:none; letter-spacing:0;"></span>
+                            </div>
+                            <div id="variantChips" class="chip-grid"></div>
                         </div>
-                        
-                        <button id="downloadBtn" class="primary-btn">
-                            <i class="fa-solid fa-download"></i> Download
+                    </div>
+                </div>
+
+                <!-- Format Options -->
+                <div class="controls-grid">
+                    <div class="field">
+                        <label for="outputContainerSelect">File Format</label>
+                        <select id="outputContainerSelect" class="styled-select">
+                            <option value="original">Best (Fastest)</option>
+                            <option value="mp4">MP4 Video</option>
+                            <option value="mkv">MKV Video</option>
+                            <option value="webm">WebM Video</option>
+                        </select>
+                    </div>
+                    <div class="field hidden" id="audioBitrateField">
+                        <label for="audioBitrateSelect">Audio Quality</label>
+                        <select id="audioBitrateSelect" class="styled-select">
+                            <option value="320k">Best (320 kbps)</option>
+                            <option value="192k" selected>High (192 kbps)</option>
+                            <option value="128k">Standard (128 kbps)</option>
+                        </select>
+                    </div>
+                    <div class="field hidden" id="dashAudioField">
+                        <label for="dashAudioSelect">Audio Track</label>
+                        <select id="dashAudioSelect" class="styled-select"></select>
+                    </div>
+                </div>
+
+                <!-- Smart Collapsible Extra / Advanced Options (Trim & Subtitles) -->
+                <div id="advancedOptionsWrap" class="advanced-wrap">
+                    <button type="button" id="advancedToggleBtn" class="advanced-toggle" aria-expanded="false" aria-controls="advancedPanel">
+                        <span class="advanced-toggle-left">
+                            <span data-icon="sliders" data-icon-size="14"></span>
+                            <span>More options</span>
+                            <span id="advancedSummary" class="advanced-summary"></span>
+                        </span>
+                        <span class="advanced-chevron" data-icon="chevronDown" data-icon-size="16"></span>
+                    </button>
+
+                    <div id="advancedPanel" class="advanced-panel hidden">
+                        <!-- Trim Clip -->
+                        <div id="trimSection">
+                            <div class="section-label">
+                                <span>Trim Clip (Optional)</span>
+                                <span style="text-transform:none; letter-spacing:0;">Example: 00:30 to 02:15</span>
+                            </div>
+                            <div class="trim-row">
+                                <div class="field">
+                                    <label for="trimStart">Start</label>
+                                    <input type="text" id="trimStart" class="styled-input" placeholder="00:00">
+                                </div>
+                                <div class="field">
+                                    <label for="trimEnd">End</label>
+                                    <input type="text" id="trimEnd" class="styled-input" placeholder="Full video">
+                                </div>
+                                <button type="button" id="resetTrimBtn" class="secondary-btn">Clear</button>
+                            </div>
+                        </div>
+
+                        <!-- Subtitles -->
+                        <div id="subsSection" class="hidden">
+                            <div class="section-label">
+                                <span>Subtitles</span>
+                            </div>
+                            <div id="subsList" class="subs-list"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Actions -->
+                <div class="action-bar">
+                    <button type="button" id="downloadActionBtn" class="primary-btn">
+                        <span data-icon="download" data-icon-size="16"></span>
+                        <span id="downloadActionText">Download Now</span>
+                    </button>
+                    <button type="button" id="addToQueueBtn" class="secondary-btn">
+                        <span data-icon="plus" data-icon-size="15"></span> Add to Queue
+                    </button>
+                    <button type="button" id="sendToLiveBtn" class="secondary-btn hidden">
+                        <span data-icon="radio" data-icon-size="15"></span> Record Live
+                    </button>
+                    <div class="spacer"></div>
+                    <button type="button" id="togglePreviewBtn" class="secondary-btn hidden">
+                        <span data-icon="play" data-icon-size="14"></span> Preview
+                    </button>
+                </div>
+
+                <div id="activeResultHint" class="hint-text hidden"></div>
+
+                <!-- Inline progress for the active Download Now job -->
+                <div id="inlineDownloadBox" class="inline-download-box hidden">
+                    <div class="job-header" style="align-items:center;">
+                        <span id="inlineDownloadStage" style="font-size:0.86rem; font-weight:600;">Starting…</span>
+                        <div class="job-actions">
+                            <button type="button" id="inlineConvertBtn" class="secondary-btn hidden" style="padding:0.35rem 0.7rem; font-size:0.78rem;">
+                                <span data-icon="scissors" data-icon-size="13"></span> Convert / Trim
+                            </button>
+                            <button type="button" id="inlineCancelBtn" class="job-icon-btn" title="Cancel">
+                                <span data-icon="stop" data-icon-size="12"></span>
+                            </button>
+                            <button type="button" id="inlineOpenQueueBtn" class="secondary-btn" style="padding:0.35rem 0.7rem; font-size:0.78rem;">
+                                View Queue
+                            </button>
+                        </div>
+                    </div>
+                    <div class="progress-row">
+                        <div class="progress-bar-bg">
+                            <div id="inlineDownloadFill" class="progress-bar-fill" style="width:0%"></div>
+                        </div>
+                        <span id="inlineDownloadPercent" class="progress-percent">0%</span>
+                    </div>
+                    <span id="inlineDownloadMeta" class="hint-text"></span>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 2: CONVERT ==================== -->
+        <section id="tab-convert" class="tab-panel hidden" role="tabpanel">
+            <div class="glass-card card-stack">
+                <input type="file" id="convertFileInput" accept="video/*,audio/*,.mkv,.ts,.m4v,.flv,.flac,.opus,.srt,.vtt" class="hidden">
+
+                <div id="convertDropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose or drop a file">
+                    <div class="dropzone-icon" data-icon="upload" data-icon-size="24"></div>
+                    <h3>Drop a Video, Audio, or Subtitle File</h3>
+                    <p>Files stay completely on your device — nothing is uploaded. Click to browse or drag a file here.</p>
+                </div>
+
+                <div id="convertFilePanel" class="hidden card-stack">
+                    <div class="history-item">
+                        <div class="history-info">
+                            <div class="history-title" id="convertFileName">file.mp4</div>
+                            <div class="history-meta" id="convertFileMeta">—</div>
+                        </div>
+                        <button type="button" id="clearConvertFileBtn" class="secondary-btn">Change File</button>
+                    </div>
+
+                    <div id="convertMediaControls" class="controls-grid">
+                        <div class="field">
+                            <label for="convFormatSelect">Convert To</label>
+                            <select id="convFormatSelect" class="styled-select">
+                                <optgroup label="Instant Audio">
+                                    <option value="wav-fast">WAV Audio (Fastest)</option>
+                                </optgroup>
+                                <optgroup label="Audio">
+                                    <option value="mp3" selected>MP3 Audio</option>
+                                    <option value="m4a">M4A (Mobile / Apple)</option>
+                                    <option value="opus">OPUS (Small Size)</option>
+                                    <option value="flac">FLAC (Lossless)</option>
+                                    <option value="wav">WAV (Studio PCM)</option>
+                                </optgroup>
+                                <optgroup label="Video">
+                                    <option value="mp4">MP4 (Works Everywhere)</option>
+                                    <option value="mkv">MKV Video</option>
+                                    <option value="webm">WebM Video</option>
+                                    <option value="gif">Animated GIF</option>
+                                </optgroup>
+                            </select>
+                        </div>
+
+                        <div class="field" id="convBitrateField">
+                            <label for="convBitrateSelect">Audio Quality</label>
+                            <select id="convBitrateSelect" class="styled-select">
+                                <option value="320k">Best (320 kbps)</option>
+                                <option value="192k" selected>High (192 kbps)</option>
+                                <option value="128k">Standard (128 kbps)</option>
+                                <option value="96k">Compact (96 kbps)</option>
+                            </select>
+                        </div>
+
+                        <div class="field hidden" id="convResField">
+                            <label for="convResSelect">Video Size</label>
+                            <select id="convResSelect" class="styled-select">
+                                <option value="auto">Keep Original</option>
+                                <option value="1080">1080p Full HD</option>
+                                <option value="720">720p HD</option>
+                                <option value="480">480p SD</option>
+                                <option value="360">360p Small</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div id="convRemuxRow" class="toggle-row hidden">
+                        <div>
+                            <span>Fast Mode (Keep Original Quality)</span>
+                            <small>Changes file format in seconds without re-encoding.</small>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="convRemuxToggle">
+                            <span class="switch-slider"></span>
+                        </label>
+                    </div>
+
+                    <div id="convTrimSection" class="trim-row">
+                        <div class="field">
+                            <label for="convTrimStart">Start Time</label>
+                            <input type="text" id="convTrimStart" class="styled-input" placeholder="00:00">
+                        </div>
+                        <div class="field">
+                            <label for="convTrimEnd">End Time</label>
+                            <input type="text" id="convTrimEnd" class="styled-input" placeholder="Full length">
+                        </div>
+                        <button type="button" id="convActionBtn" class="primary-gradient-btn btn-rect">
+                            <span data-icon="zap" data-icon-size="16"></span> Convert File
                         </button>
                     </div>
-                    
-                    <div class="progress-container hidden" id="progressContainer">
-                        <div class="progress-header">
-                            <p class="progress-text" id="progressText">Preparing download...</p>
-                            <span class="progress-percent" id="progressPercent">0%</span>
+
+                    <div id="convProgressBox" class="inline-progress hidden">
+                        <div class="progress-row">
+                            <div class="progress-bar-bg">
+                                <div id="convProgressFill" class="progress-bar-fill" style="width:0%"></div>
+                            </div>
+                            <span id="convProgressPercent" class="progress-percent">0%</span>
                         </div>
-                        <div class="progress-bar-bg">
-                            <div class="progress-bar-fill" id="progressFill"></div>
-                        </div>
-                        <p class="progress-info" id="progressInfo"></p>
+                        <span id="convProgressText" class="hint-text">Preparing…</span>
                     </div>
                 </div>
             </div>
         </section>
-        
-        <footer>
-            <p>Powered By Omniscient Intelligence &copy; 2026</p>
-        </footer>
+
+        <!-- ==================== TAB 3: LIVE ==================== -->
+        <section id="tab-live" class="tab-panel hidden" role="tabpanel">
+            <div class="glass-card card-stack">
+                <div class="card-heading">
+                    <h3>Record a Live Stream</h3>
+                    <p>Paste a live stream link (<code>.m3u8</code>) and click <b>Start</b>. Click <b>Stop &amp; Save</b> anytime to download the recording.</p>
+                </div>
+
+                <div class="live-bar">
+                    <span class="live-bar-icon" data-icon="radio" data-icon-size="18"></span>
+                    <input type="url" id="liveUrlInput" class="text-input" placeholder="Paste live stream link (.m3u8)…" autocomplete="off" spellcheck="false">
+                    <div class="live-bar-actions">
+                        <button type="button" id="liveInspectBtn" class="secondary-btn">Qualities</button>
+                        <button type="button" id="liveStartBtn" class="primary-gradient-btn btn-rect">
+                            <span data-icon="radio" data-icon-size="15"></span> Start
+                        </button>
+                    </div>
+                </div>
+
+                <div id="liveVariantField" class="field hidden">
+                    <label for="liveVariantSelect">Stream Quality</label>
+                    <select id="liveVariantSelect" class="styled-select"></select>
+                </div>
+
+                <div id="liveActiveBox" class="live-status-box hidden">
+                    <div class="rec-indicator">
+                        <span class="rec-dot"></span> RECORDING
+                    </div>
+                    <div class="live-metrics">
+                        <div><span>TIME</span><b id="liveElapsed">00:00</b></div>
+                        <div><span>SAVED</span><b id="liveBytes">0 MB</b></div>
+                        <div><span>PARTS</span><b id="liveSegments">0</b></div>
+                        <div><span>SPEED</span><b id="liveSpeed">0 KB/s</b></div>
+                    </div>
+                    <button type="button" id="liveStopBtn" class="secondary-btn danger-btn">
+                        <span data-icon="stop" data-icon-size="14"></span> Stop &amp; Save
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 4: QUEUE ==================== -->
+        <section id="tab-queue" class="tab-panel hidden" role="tabpanel">
+            <div class="glass-card card-stack-sm">
+                <div class="section-label" style="margin-bottom:0;">
+                    <span>Download Multiple Links</span>
+                    <span style="text-transform:none; letter-spacing:0;">One link per line</span>
+                </div>
+                <textarea id="batchUrlsInput" class="styled-textarea" placeholder="Paste multiple video or audio links here…"></textarea>
+                <div class="action-bar" style="border-top:none; padding-top:0;">
+                    <select id="batchFormatSelect" class="styled-select" style="max-width:190px;">
+                        <option value="mp4">Video (MP4)</option>
+                        <option value="mp3">Audio Only (MP3)</option>
+                    </select>
+                    <button type="button" id="batchAddBtn" class="primary-gradient-btn btn-rect">
+                        <span data-icon="plus" data-icon-size="15"></span> Add All
+                    </button>
+                    <div class="spacer"></div>
+                    <button type="button" id="clearCompletedJobsBtn" class="secondary-btn">Clear Done</button>
+                </div>
+            </div>
+
+            <div class="glass-card card-stack-sm">
+                <div class="section-label" style="margin-bottom:0;">
+                    <span>Downloads</span>
+                    <span id="queueSummaryText" style="text-transform:none; letter-spacing:0;">0 items</span>
+                </div>
+                <div id="queueList" class="queue-list">
+                    <div class="queue-empty">Nothing here yet. Start a download or paste links above.</div>
+                </div>
+            </div>
+        </section>
     </main>
 
-    <script src="script.js?v=4"></script>
+    <footer>
+        <b>Omniscient Downloader</b> &bull; Fast, private &amp; free
+    </footer>
+
+    <!-- ==================== SETTINGS MODAL ==================== -->
+    <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <h3 id="settingsTitle"><span data-icon="settings" data-icon-size="18"></span> Settings</h3>
+                <button type="button" class="mini-action" data-close-modal aria-label="Close settings">
+                    <span data-icon="x" data-icon-size="16"></span>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div class="setting-group">
+                    <div class="setting-group-title">Connection</div>
+                    <div class="field">
+                        <label for="routingModeSelect">Download Mode</label>
+                        <select id="routingModeSelect" class="styled-select">
+                            <option value="smart">Auto (Recommended)</option>
+                            <option value="offline-only">Device Only (No Server)</option>
+                            <option value="online-first">Server First</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="bridgeUrlInput">Server URL (Optional)</label>
+                        <div class="bridge-row">
+                            <input type="url" id="bridgeUrlInput" class="styled-input" placeholder="Leave blank for automatic">
+                            <button type="button" id="testBridgeBtn" class="secondary-btn">Test</button>
+                        </div>
+                        <span id="bridgeTestResult" class="hint-text">Leave blank to auto-detect. Only needed if you host the backend separately.</span>
+                    </div>
+                </div>
+
+                <div class="setting-group">
+                    <div class="setting-group-title">Downloads &amp; Storage</div>
+                    <div class="field">
+                        <label for="concurrencyInput">Parallel Connections: <b id="concurrencyVal">4</b></label>
+                        <input type="range" id="concurrencyInput" min="1" max="8" value="4" style="accent-color:#8a2be2;">
+                    </div>
+                    <div class="toggle-row">
+                        <div>
+                            <span>Ask Where to Save Files</span>
+                            <small>Lets you pick a folder directly on Chrome / Edge.</small>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="diskPickerToggle">
+                            <span class="switch-slider"></span>
+                        </label>
+                    </div>
+                    <div class="toggle-row">
+                        <div>
+                            <span>Temporary Browser Storage</span>
+                            <small id="opfsUsageText">Checking…</small>
+                        </div>
+                        <button type="button" id="cleanOpfsBtn" class="secondary-btn">Clean Up</button>
+                    </div>
+                </div>
+
+                <div class="setting-group">
+                    <div class="setting-group-title">Converter Options</div>
+                    <div class="field">
+                        <label for="ffmpegBaseInput">Custom Converter URL (Optional)</label>
+                        <input type="url" id="ffmpegBaseInput" class="styled-input" placeholder="Leave blank for default">
+                    </div>
+                    <div class="toggle-row">
+                        <div>
+                            <span>Allow One-Time Converter Download</span>
+                            <small>Needed for MP4, MKV, WebM, MP3 &amp; GIF conversion on your device (~31 MB, cached once).</small>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="ffmpegCdnToggle">
+                            <span class="switch-slider"></span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="secondary-btn" data-close-modal>Cancel</button>
+                <button type="button" id="saveSettingsBtn" class="primary-gradient-btn btn-rect">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== HISTORY MODAL ==================== -->
+    <div id="historyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <h3 id="historyTitle"><span data-icon="history" data-icon-size="18"></span> History</h3>
+                <button type="button" class="mini-action" data-close-modal aria-label="Close history">
+                    <span data-icon="x" data-icon-size="16"></span>
+                </button>
+            </div>
+            <div class="modal-body">
+                <input type="search" id="historySearchInput" class="styled-input" placeholder="Search downloads…">
+                <div id="historyList" style="display:flex; flex-direction:column; gap:0.55rem;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="exportHistoryBtn" class="secondary-btn">Export</button>
+                <button type="button" id="clearHistoryBtn" class="secondary-btn danger-btn">Clear All</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== CONVERTER SETUP MODAL ==================== -->
+    <div id="wasmConsentModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+        <div class="modal-dialog" style="max-width:440px;">
+            <div class="modal-header">
+                <h3><span data-icon="cpu" data-icon-size="18"></span> Enable Extra Formats?</h3>
+                <button type="button" class="mini-action" data-close-modal aria-label="Close">
+                    <span data-icon="x" data-icon-size="16"></span>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="hint-text" style="font-size:0.9rem; color:var(--text-main);">
+                    To convert files to <b>MP4, MKV, WebM, MP3, or GIF</b> on your device, Omniscient needs to download its free built-in converter once (~31 MB).
+                </p>
+                <p class="hint-text">
+                    Your browser saves it locally so you only download it once.
+                </p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="secondary-btn" data-close-modal>Cancel</button>
+                <button type="button" id="confirmWasmCdnBtn" class="primary-gradient-btn btn-rect">Enable &amp; Continue</button>
+            </div>
+        </div>
+    </div>
+
+    <script type="module" src="js/app.js"></script>
 </body>
 </html>

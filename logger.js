@@ -33,6 +33,9 @@ function writeLog(level, message, meta) {
     console.log(`${color}${rawMsg}${colors.RESET}`);
 
     // Append to file
+    if (!fs.existsSync(LOGS_DIR)) {
+        try { fs.mkdirSync(LOGS_DIR, { recursive: true }); } catch {}
+    }
     fs.appendFile(LOG_FILE, rawMsg + '\n', (err) => {
         if (err) {
             console.error('Failed to write to log file:', err);
