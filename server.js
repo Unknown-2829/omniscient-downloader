@@ -83,7 +83,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const WARP_HOST = process.env.WARP_HOST || '127.0.0.1';
 const WARP_PORT = Number(process.env.WARP_PORT) || 4001;
-const INFO_CACHE_TTL_MS = 5 * 60 * 1000;
+const INFO_CACHE_TTL_MS = 10 * 60 * 1000;
 const INFO_CACHE_MAX = 200;
 const LEGACY_JOB_TTL_MS = 30 * 60 * 1000;
 const MAX_CONCURRENT_LEGACY_JOBS = Math.max(1, Number(process.env.MAX_CONCURRENT_LEGACY_JOBS) || 4);
@@ -142,6 +142,7 @@ const progressClients = new Map();
 const activeJobs = new Map();
 const activeChildren = new Set();
 const infoCache = new Map(); // normalizedUrl -> { ts, data, rawInfo }
+const inFlightInfo = new Map(); // normalizedUrl -> Promise<{ data, rawInfo }>
 const MAX_INFO_STDOUT_BYTES = 8 * 1024 * 1024; // 8 MB RAM guard for Render Free 512 MB
 
 const ALLOWED_FORMATS = new Set(['mp4', 'mkv', 'webm', 'mp3', 'm4a', 'wav', 'opus', 'flac', 'aac']);
@@ -390,7 +391,7 @@ function setCachedInfo(url, data, rawInfo) {
     infoCache.set(url, { ts: Date.now(), data, rawInfo });
 }
 
-function fetchJsonWithYtdlp(url, proxyUrl, timeoutMs = 25_000) {
+function fetchJsonWithYtdlp(url, proxyUrl, timeoutMs = 45_000) {
     return new Promise((resolve, reject) => {
         if (!ytdlpPath) return reject(new Error('yt-dlp binary not available'));
         const args = [...buildCommonYtdlpArgs(url, proxyUrl), '--dump-single-json', '--skip-download', url];
@@ -698,26 +699,32 @@ app.get('/api/info', async (req, res) => {
     }
 
     if (ytdlpPath) {
-        const proxyAlive = await isProxyAlive();
-        const proxyUrl = getSelectedProxy(proxyAlive);
         try {
-            const rawInfo = await fetchJsonWithYtdlp(url, proxyUrl);
-            const data = normalizeYtdlpInfo(rawInfo, videoId);
-            setCachedInfo(url, data, rawInfo);
-            return res.json(data);
-        } catch (err) {
-            logger.error(`yt-dlp info error (proxy=${!!proxyUrl}): ${err.message}`);
-            // Quick retry without proxy if proxy caused failure
-            if (proxyUrl) {
-                try {
-                    const rawInfo = await fetchJsonWithYtdlp(url, null);
+            let pending = inFlightInfo.get(url);
+            if (!pending) {
+                pending = (async () => {
+                    const proxyAlive = await isProxyAlive();
+                    const proxyUrl = getSelectedProxy(proxyAlive);
+                    let rawInfo;
+                    try {
+                        rawInfo = await fetchJsonWithYtdlp(url, proxyUrl);
+                    } catch (err) {
+                        logger.error(`yt-dlp info error (proxy=${!!proxyUrl}): ${err.message}`);
+                        if (!proxyUrl) throw err;
+                        rawInfo = await fetchJsonWithYtdlp(url, null);
+                    }
                     const data = normalizeYtdlpInfo(rawInfo, videoId);
                     setCachedInfo(url, data, rawInfo);
-                    return res.json(data);
-                } catch (err2) {
-                    logger.error(`yt-dlp info retry error: ${err2.message}`);
-                }
+                    return { data, rawInfo };
+                })().finally(() => {
+                    inFlightInfo.delete(url);
+                });
+                inFlightInfo.set(url, pending);
             }
+            const result = await pending;
+            return res.json(result.data);
+        } catch (err) {
+            logger.error(`yt-dlp info retry error: ${err.message}`);
         }
     }
 
@@ -768,7 +775,7 @@ app.get('/api/resolve', async (req, res) => {
         try {
             const proxyAlive = await isProxyAlive();
             const proxyUrl = getSelectedProxy(proxyAlive);
-            const rawInfo = await fetchJsonWithYtdlp(check.url, proxyUrl, 15_000);
+            const rawInfo = await fetchJsonWithYtdlp(check.url, proxyUrl, 40_000);
             const data = normalizeYtdlpInfo(rawInfo, extractVideoId(check.url));
             setCachedInfo(check.url, data, rawInfo);
             cached = { data, rawInfo };

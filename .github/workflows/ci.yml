@@ -23,6 +23,8 @@ jobs:
           node-version: "24"
 
       - name: Install production dependencies
+        env:
+          YOUTUBE_DL_SKIP_DOWNLOAD: "true"
         run: npm install --omit=dev --no-audit --no-fund
 
       - name: Syntax check backend

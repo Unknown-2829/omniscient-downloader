@@ -46,7 +46,7 @@ There is no user account system, database, analytics, or dependency on third-par
   - Supports `SegmentTemplate` (`$RepresentationID$`, `$Number$`, `$Number%05d$`, `$Time$`, `$Bandwidth$`), `SegmentTimeline` (`<S t d r/>` including negative repeat counts), `SegmentList`, and single-file `SegmentBase`
   - Per-track Widevine, PlayReady, FairPlay, and CENC `ContentProtection` detection (keeps non-DRM qualities selectable)
   - Downloads video and audio tracks concurrently and performs lossless client-side muxing (`-c copy +faststart`)
-- **Platform extraction & playlists via `yt-dlp`** — Deduplicates video quality buckets per resolution/FPS (preferring direct `https` and H.264/avc1 MP4 streams), expands playlists (up to 50 items via `/api/playlist`) directly into the Queue, embeds `title`/`artist` container tags on streamed outputs, lists audio tracks and prioritized manual/auto subtitles (formatted with `Intl.DisplayNames`), caches metadata in memory for 5 minutes (200 entries, 8 MB stdout cap), and falls back to YouTube `oEmbed` when extraction fails.
+- **Platform extraction & playlists via `yt-dlp`** — Deduplicates video quality buckets per resolution/FPS (preferring direct `https` and H.264/avc1 MP4 streams), expands playlists (up to 50 items via `/api/playlist`) directly into the Queue, embeds `title`/`artist` container tags on streamed outputs, lists audio tracks and prioritized manual/auto subtitles (formatted with `Intl.DisplayNames`), caches metadata in memory for 10 minutes (200 entries, 8 MB stdout cap), and falls back to YouTube `oEmbed` when extraction fails.
 - **1-hop redirect or live pipe** — `/api/resolve` redirects the browser directly to the CDN URL when safe (skipping HLS/DASH and IP-locked hosts such as `googlevideo.com`, `fbcdn.net`, and `cdninstagram.com`). Otherwise `/api/stream` pipes `yt-dlp` (and `ffmpeg` when remuxing/transcoding) straight through RAM to the HTTP response without writing to disk.
 
 ### Live Stream Recording
@@ -116,7 +116,7 @@ Input (URL, Multi-Link Batch, Share Target, or Dropped File)
    │                                         • File System Access API → OPFS → Blob
    │
    └── Platform / CORS-blocked URL ───────► Optional Express Backend (server.js)
-                                             1. /api/info    → Metadata, formats, subtitles (5m cache)
+                                             1. /api/info    → Metadata, formats, subtitles (10m cache)
                                              2. /api/resolve → Direct CDN redirect (when safe)
                                              3. /api/stream  → yt-dlp [| ffmpeg] → HTTP response pipe
                                              4. /api/subs    → Single subtitle track (.vtt/.srt)

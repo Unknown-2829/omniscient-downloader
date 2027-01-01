@@ -21,12 +21,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install production Node dependencies (yt-dlp binary installed via postinstall)
+# Install production Node dependencies.
+# Skip youtube-dl-exec's GitHub REST API postinstall (avoids cloud IP rate limits)
+# and fetch the arch-independent yt-dlp binary directly from GitHub release redirects.
 # Remove duplicate ffmpeg-static binary (~75 MB) since system ffmpeg is already installed.
 COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund \
+RUN YOUTUBE_DL_SKIP_DOWNLOAD=true npm install --omit=dev --no-audit --no-fund \
+    && mkdir -p /app/node_modules/youtube-dl-exec/bin \
+    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /app/node_modules/youtube-dl-exec/bin/yt-dlp \
+    && chmod -R 755 /app/node_modules/youtube-dl-exec/bin/ \
     && rm -rf /app/node_modules/ffmpeg-static/ffmpeg \
-    && { chmod -R 755 /app/node_modules/youtube-dl-exec/bin/ 2>/dev/null || true; } \
     && npm cache clean --force
 
 # Copy application files
