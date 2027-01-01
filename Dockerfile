@@ -1,4 +1,4 @@
-# Use Debian-based Node 24 LTS slim image (Node 20 reached EOL in April 2026)
+# Use Debian-based Node 26 LTS slim image
 FROM node:26-slim
 
 # Install system dependencies (FFmpeg, Python 3, certs, curl, network tools, Cloudflare WARP)

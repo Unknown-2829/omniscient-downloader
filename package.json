@@ -1,6 +1,6 @@
 {
   "name": "omniscient-downloader",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Self-hostable web media downloader, live HLS recorder, and in-browser FFmpeg WASM converter with optional yt-dlp, FFmpeg, and Cloudflare WARP backend.",
   "main": "server.js",
   "license": "MIT",

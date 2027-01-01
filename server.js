@@ -594,7 +594,7 @@ app.get('/api/health', async (req, res) => {
     const proxyAlive = await isProxyAlive();
     res.json({
         status: 'ok',
-        version: '2.0.0',
+        version: '2.1.0',
         ytdlp: !!ytdlpPath,
         ffmpeg: !!ffmpegPath,
         warpProxy: proxyAlive,

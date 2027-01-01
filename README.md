@@ -7,7 +7,7 @@
 Download videos, audio, playlists, and subtitles from **YouTube, Instagram, TikTok, X**, **HLS (`.m3u8`)**, **DASH (`.mpd`)**, and direct links — or convert and trim local files directly in the browser using **Web Audio** and **FFmpeg WASM `0.13.0`**.
 
 [![CI](https://github.com/Unknown-2829/omniscient-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/Unknown-2829/omniscient-downloader/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Unknown-2829/omniscient-downloader?color=8a2be2)](https://github.com/Unknown-2829/omniscient-downloader/releases/tag/v2.0.0)
+[![Release](https://img.shields.io/github/v/release/Unknown-2829/omniscient-downloader?color=8a2be2)](https://github.com/Unknown-2829/omniscient-downloader/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-a855f7.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-10b981.svg)](package.json)
 [![FFmpeg WASM](https://img.shields.io/badge/FFmpeg_WASM-0.13.0-ff2a5f.svg)](public/js/engine/ffmpeg-engine.js)
@@ -151,7 +151,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-The container (`node:24-slim`) bundles `python3`, system `ffmpeg` (stripping duplicate `ffmpeg-static`), and `cloudflare-warp` (`socks5h://127.0.0.1:4001`), with `NET_ADMIN` + `/dev/net/tun` and a `512m` memory limit configured in [`docker-compose.yml`](docker-compose.yml).
+The container (`node:26-slim`) bundles `python3`, system `ffmpeg` (stripping duplicate `ffmpeg-static`), and `cloudflare-warp` (`socks5h://127.0.0.1:4001`), with `NET_ADMIN` + `/dev/net/tun` and a `512m` memory limit configured in [`docker-compose.yml`](docker-compose.yml).
 
 ### 3. Static Frontend Only
 `public/` has no build step. Serve it with any static web host (or connect a separately hosted backend by pasting its URL into **Settings → Server URL**):
@@ -270,7 +270,7 @@ Note that Cloudflare Pages enforces a 25 MB per-file limit, so host self-hosted 
 ├── server.js                   # Optional Express 5 + yt-dlp + FFmpeg backend
 ├── storage.js                  # Optional S3-compatible object storage helper
 ├── logger.js                   # Console + logs/app.log writer (+ optional S3 sync)
-├── Dockerfile                  # node:24-slim + Python 3 + FFmpeg + WARP
+├── Dockerfile                  # node:26-slim + Python 3 + FFmpeg + WARP
 ├── start.sh                    # COOKIES_BASE64, verified WARP boot, yt-dlp update
 ├── docker-compose.yml          # Local Docker setup with TUN & WARP state volume
 ├── render.yaml                 # Render Docker Blueprint

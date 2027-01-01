@@ -3,6 +3,34 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2027-01-01
+
+### Added
+- `GET /api/playlist` endpoint to expand up to 50 playlist entries via `--flat-playlist` directly into the Queue.
+- `POST /api/cancel` endpoint and `MAX_CONCURRENT_LEGACY_JOBS` limit (default `4`) for legacy `/api/download` jobs.
+- Zero-disk `title`/`artist` FFmpeg container metadata tagging on `/api/stream` (including ID3v2.3 for MP3).
+- Backend live stream recording support in the **Live** tab (`.mkv`), saving recorded bytes cleanly on **Stop & Save**.
+- Configurable **Simultaneous Downloads** slider (`1–4`) in Settings wired to `queue.setMaxConcurrent()`.
+- Pre-flight DNS SSRF check, IPv4-mapped IPv6 (`::ffff:*`), CGNAT, multicast, and embedded-credential blocking.
+- Log URL redaction (`logger.redactUrl`), size-based rotation (`LOG_MAX_BYTES`), and opt-in S3 log sync (`SYNC_LOGS_TO_CLOUD`).
+- `inFlightInfo` request deduplication on `/api/info` and `writer.reset()` on all storage writers (`fs-access`, `opfs`, `memory`).
+- GitHub Actions server smoke/SSRF tests, Linux `Docker Build Check` job, and `.github/dependabot.yml`.
+
+### Changed
+- Upgraded Docker base image to `node:26-slim` and GitHub Actions (`actions/checkout@v7`, `actions/setup-node@v7`).
+- Bypassed `youtube-dl-exec`'s GitHub REST API postinstall in Docker (direct release CDN fetch) and CI (`YOUTUBE_DL_SKIP_DOWNLOAD=true`) to prevent cloud IP rate-limit failures.
+- Enabled TLS verification in `yt-dlp` by default (opt-out requires `ALLOW_INSECURE_TLS=true`).
+- Dropped root privileges to the `node` user in `start.sh` before starting `server.js`.
+- Raised `fetchJsonWithYtdlp` timeout from `25s` to `45s` (`/api/resolve` miss refresh `40s`) and extended `/api/info` RAM cache from `5m` to `10m`.
+- Preferred H.264 (`avc1`) MP4 streams during `/api/stream` format selection.
+- Updated Service Worker cache to `omniscient-shell-v3.1` using `Promise.allSettled` on install.
+
+### Fixed
+- File corruption when an origin ignores HTTP `Range` on resume and responds with `200`.
+- Missing `#EXT-X-MAP` init-segment switches across `#EXT-X-DISCONTINUITY` boundaries in VOD HLS downloads.
+- Overly broad DASH manifest DRM blocking (now evaluated per track; multi-period manifests select the longest period).
+- `activeJobs` Map memory leak for unclaimed legacy download jobs (30-minute TTL cleanup).
+
 ## [2.0.0] - 2027-01-01
 
 ### Highlights
