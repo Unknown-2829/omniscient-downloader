@@ -5,45 +5,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [2.0.0] - 2027-01-01
 
+### Highlights
+Major rewrite combining a zero-build browser media engine (direct downloads, HLS/DASH parsing, AES-128 decryption, live recording, batch queues, and FFmpeg WASM `0.13.0` conversion) with an upgraded Express 5 + `yt-dlp` + FFmpeg streaming backend.
+
 ### Added
-- **Offline-First Client Engine** (`public/js/engine/`):
-  - Smart URL & local file classifier (Direct, HLS `.m3u8`, DASH `.mpd`, 18+ platforms, multi-link batch detection)
-  - Adaptive zero-RAM writer (`File System Access API` → `OPFS` → `Blob` fallback)
-  - Concurrent chunked downloader with retry/backoff, `Range` pause/resume, speed & ETA tracking
-  - Pure-JS HLS (`.m3u8`) engine with master/media playlists, byte-range, fMP4 `#EXT-X-MAP`, native `WebCrypto` AES-128 decryption, segment-level trim, and Live Stream Recorder
-  - Pure-JS DASH (`.mpd`) engine (`SegmentTemplate`, `SegmentTimeline`, `SegmentList`, `SegmentBase`) with lossless video+audio muxing
-  - Pure-JS instant offline WAV audio extractor & `VTT ↔ SRT` subtitle converter
-  - Lazy-loaded **FFmpeg WASM `0.13.0`** (`@ffmpeg/core-mt` multi-threaded + recursive ESM Blob bundler + `WORKERFS` mount) with explicit user consent before any CDN fallback
-  - Queue manager with pause/resume/cancel/retry and live canvas speed sparkline
-  - Local `localStorage` history (search, JSON export, clear)
-- **Upgraded Dark Glassmorphism UI & PWA**:
-  - Integrated **Download**, **Convert**, **Live**, and **Queue** tabs with cross-tab Activity Bar & inline download progress
-  - One-click **Convert / Trim** handoff from completed downloads
-  - Smart collapsible **More options** panel (Trim + prioritized readable subtitle names)
-  - Self-contained SVG icon set (zero external FontAwesome/Google Fonts CDN calls)
-  - PWA `manifest.json` (Web Share Target) + offline shell Service Worker (`sw.js`)
-  - Responsive mobile layout (`390px+`)
-- **Zero-Disk Smart Hybrid Bridge (`server.js` v2)**:
-  - `/api/resolve` (1-hop direct CDN redirect when safe)
-  - `/api/stream` (zero-disk live RAM pipe with immediate child cleanup on abort & transient `403` retry)
-  - `/api/subs` (subtitle track downloader with proper `429` handling)
-  - 5-minute `/api/info` cache, `express-rate-limit`, SSRF guards, RFC 5987 safe filenames, `ALLOWED_ORIGINS` CORS, `COOP`/`COEP` headers
-  - Graceful `SIGTERM`/`SIGINT` shutdown & non-blocking background `yt-dlp` update
-- **Deployment & Linux/Docker Optimizations**:
-  - `node:24-slim` LTS Dockerfile (duplicate `ffmpeg-static` binary stripped, 512 MB RAM tuning, `HEALTHCHECK`)
-  - Hardened `start.sh` with verified `warp=on|plus` check, `socks5h://` DNS proxying, `COOKIES_BASE64`, `WARP_LICENSE_KEY`, `ENABLE_WARP`
-  - Ready-to-use `render.yaml`, `docker-compose.yml`, `vercel.json`, `public/_headers`, `.gitattributes`
-- **Open-Source Standards**:
-  - `LICENSE` (MIT), `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, GitHub issue/PR templates, and GitHub Actions CI
+- **Client-Side Media Engine (`public/js/engine/`)**
+  - **URL & File Classifier (`classifier.js`)**: Detects `.m3u8`/`.m3u`, `.mpd`, 13 video extensions, 9 audio extensions, `.vtt`/`.srt` subtitles, 18 platforms (`YouTube`, `Instagram`, `TikTok`, `X / Twitter`, `Facebook`, `Reddit`, `Snapchat`, `Twitch`, `Vimeo`, `SoundCloud`, `Pinterest`, `Dailymotion`, `Bilibili`, `LinkedIn`, `Threads`, `Spotify`, `Kick`, `Rumble`), bare domains, extensionless streams via `Content-Type`, and multi-link batch pastes.
+  - **Concurrent Downloader (`downloader.js`)**: 1–8 configurable parallel workers with ordered commit backpressure, exponential backoff + `Retry-After` handling, HTTP `Range` pause/resume reconnects, and smoothed speed/ETA reporting.
+  - **Pure-JS HLS Engine (`hls-engine.js`)**: Master/media playlists, variant/audio/subtitle groups, `#EXT-X-BYTERANGE`, `#EXT-X-MAP` fMP4 init maps (including rotating live init segments), native WebCrypto `AES-128-CBC` decryption with key caching, DRM/`SAMPLE-AES`/FairPlay detection, segment-level trim, and live `.m3u8` recording with bounded sequence dedupe.
+  - **Pure-JS DASH Engine (`dash-engine.js`)**: MPD XML parser (`SegmentTemplate` with `$RepresentationID$`/`$Number$`/`$Time$`/`$Bandwidth$`, `SegmentTimeline` `<S t d r/>`, `SegmentList`, `SegmentBase`), Widevine/PlayReady/FairPlay/CENC DRM detection, segment-level trim, and lossless client-side video+audio muxing.
+  - **In-Browser Conversion (`media-utils.js`, `ffmpeg-engine.js`)**: Instant Web Audio 16-bit PCM WAV extraction and `VTT ↔ SRT` subtitle conversion with zero extra download; lazy-loaded **FFmpeg WASM `0.13.0`** (`@ffmpeg/core-mt` multi-threaded when `crossOriginIsolated`, recursive ESM Blob bundler, `WORKERFS` mount with 550 MB MEMFS guard) converting/remuxing to `MP4`, `MKV`, `WebM`, `MP3`, `M4A`, `OPUS`, `FLAC`, `WAV`, and `GIF`.
+  - **Adaptive Storage (`storage.js`)**: `File System Access API` → `OPFS` → in-memory `Blob` fallback, with automatic cleanup of OPFS temp files older than 2 hours.
+  - **Queue & History (`queue-manager.js`, `history.js`)**: Concurrent job queue with pause/resume/cancel/retry, Canvas speed sparklines, 1-click **Convert / Trim** handoff, and `localStorage` history (max 100 entries, search, JSON export, re-analyze).
+- **Web UI & PWA (`public/`)**
+  - 4-tab responsive layout (**Download**, **Convert**, **Live**, **Queue**) with cross-tab live Activity Bar, inline video/audio preview, collapsible **More options** (Trim + `Intl.DisplayNames`-sorted subtitles), global drag-and-drop overlay, inline SVG icons, Web Share Target (`manifest.json`), and app-shell Service Worker (`sw.js`).
+- **Backend API & Streaming (`server.js`)**
+  - `/api/health` capability check, `/api/info` with 5-minute RAM cache (200 entries, 8 MB stdout cap) and YouTube `oEmbed` fallback, `/api/resolve` for safe 1-hop CDN redirects, `/api/stream` streaming `yt-dlp` (optionally piped through `ffmpeg` for `mp4`, `webm`, `mp3`, `m4a`, `wav`, `opus`, `flac`, `aac`, plus `--download-sections` trim and transient `403` retry), and `/api/subs` for single subtitle downloads with `429` handling.
+  - `express-rate-limit` windows, SSRF checks on literal private/local hosts, RFC 5987 safe `Content-Disposition`, `ALLOWED_ORIGINS` CORS, `COOP`/`COEP` headers, graceful `SIGTERM`/`SIGINT` cleanup.
+- **Container & Deployment**
+  - `node:24-slim` `Dockerfile` (system `ffmpeg`, `python3`, `cloudflare-warp`, duplicate `ffmpeg-static` removed, `HEALTHCHECK`), hardened `start.sh` (`COOKIES_BASE64`, verified `warp=on|plus` check via `cdn-cgi/trace`, bounded `yt-dlp` nightly update), `docker-compose.yml`, `render.yaml`, `vercel.json`, `public/_headers`.
+- **Repository & CI**
+  - MIT `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, issue/PR templates, and GitHub Actions CI (Node 24 LTS).
 
 ### Changed
-- Upgraded backend dependencies: `express@5.3.0`, `express-rate-limit@8.7.6`, `dotenv@18.0.10`, `cors@2.8.6`, `@aws-sdk/client-s3@3.1200.0`, `ffmpeg-static@5.3.0`, `youtube-dl-exec@3.1.20` (`0` npm audit vulnerabilities).
-- Prefer direct `https` formats over untested `m3u8` formats for reliable YouTube/Instagram streaming.
-- Replaced technical UI jargon with clean, user-friendly labels and non-blocking toasts.
+- Upgraded production dependencies: `express@5.3.0`, `express-rate-limit@8.7.6`, `dotenv@18.0.10`, `cors@2.8.6`, `@aws-sdk/client-s3@3.1200.0`, `ffmpeg-static@5.3.0`, `youtube-dl-exec@3.1.20` (`0` npm audit vulnerabilities).
+- Prefer direct `https` formats over `m3u8` during `yt-dlp` format scoring for better streaming reliability.
 
 ### Removed
-- Third-party downloader API integrations (Cobalt, VKR) and legacy blocking `alert()` dialogs.
-- Obsolete single-file `public/script.js` and `public/style.css`.
+- Third-party downloader API integrations (Cobalt, VKR).
+- Legacy monolithic `public/script.js` and `public/style.css`.
 
 ## [1.0.0] - 2026-08-23
-- Initial clean Node.js architecture with Express backend, `yt-dlp` engine, S3/R2 helper, and glassmorphism web UI.
+- Initial clean Node.js architecture with Express backend, `yt-dlp` runner, S3/R2 helper, and web UI.
