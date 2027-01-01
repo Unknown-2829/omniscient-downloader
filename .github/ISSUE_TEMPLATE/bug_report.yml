@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug, error, or broken download flow
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the Download / Convert / Live / Queue tab
+        2. Paste link or drop file
+        3. Click ...
+        4. See error
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where are you running Omniscient?
+      options:
+        - Local Node.js
+        - Render (Docker)
+        - Cloudflare Pages / Vercel (Static)
+        - Self-hosted Docker / VPS
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser & OS
+      placeholder: e.g. Chrome 145 on Windows 11, Safari on iOS
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console / Server Logs (optional)
+      description: Paste any relevant errors (redact private URLs/tokens).
+      render: text

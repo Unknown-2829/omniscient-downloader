@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Syntax, Assets & Security Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install production dependencies
+        run: npm install --omit=dev --no-audit --no-fund
+
+      - name: Syntax check backend
+        run: npm run check
+
+      - name: Syntax check frontend ES modules
+        run: |
+          find public/js -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Validate JSON files & Service Worker manifest
+        run: |
+          node -e '
+            const fs = require("fs"), path = require("path"), assert = require("assert");
+            for (const f of ["package.json", "vercel.json", "public/manifest.json"]) {
+              JSON.parse(fs.readFileSync(f, "utf8"));
+            }
+            const sw = fs.readFileSync("public/sw.js", "utf8");
+            const block = sw.match(/SHELL_ASSETS\s*=\s*\[([\s\S]*?)\]/)[1];
+            const assets = [...block.matchAll(/\x27(\/[^\x27]*)\x27/g)].map(m => m[1]).filter(p => p !== "/");
+            for (const p of assets) {
+              assert.ok(fs.existsSync(path.join("public", p.slice(1))), "Missing SW asset: " + p);
+            }
+            const html = fs.readFileSync("public/index.html", "utf8");
+            const app = fs.readFileSync("public/js/app.js", "utf8");
+            const ids = [...new Set([...app.matchAll(/\$\(\x27([^\x27]+)\x27\)/g)].map(m => m[1]))];
+            const missing = ids.filter(id => !html.includes(`id="${id}"`));
+            assert.deepStrictEqual(missing, [], "Missing HTML IDs: " + missing.join(", "));
+            console.log("Verified", assets.length, "SW assets and", ids.length, "HTML ID bindings.");
+          '
+
+      - name: Check start.sh syntax and LF line endings
+        run: |
+          bash -n start.sh
+          for f in start.sh Dockerfile docker-compose.yml render.yaml .dockerignore; do
+            ! grep -q $'\r' "$f" || { echo "CRLF detected in $f"; exit 1; }
+          done
+
+      - name: Run unit tests (classifier, media-utils, hls, dash)
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { classifyUrl, splitBatchUrls } from "./public/js/engine/classifier.js";
+            import { formatTime, parseTimecode, vttToSrt, srtToVtt, audioBufferToWavBlob } from "./public/js/engine/media-utils.js";
+            import { parseHlsManifest } from "./public/js/engine/hls-engine.js";
+            import { parseIsoDuration } from "./public/js/engine/dash-engine.js";
+
+            assert.equal(classifyUrl("https://cdn.example.com/a.m3u8").kind, "hls");
+            assert.equal(classifyUrl("https://cdn.example.com/a.mpd").kind, "dash");
+            assert.equal(classifyUrl("youtu.be/dQw4w9WgXcQ").normalizedUrl, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+            assert.equal(splitBatchUrls("https://a.com/1.mp4 https://b.com/2.mp3 https://a.com/1.mp4").length, 2);
+            assert.equal(formatTime(3661), "1:01:01");
+            assert.equal(parseTimecode("1:02:03"), 3723);
+            const srt = vttToSrt("WEBVTT\n\n01:02:03.456 --> 01:02:05.789\nHi");
+            assert.ok(srt.includes("01:02:03,456 --> 01:02:05,789"));
+            assert.ok(srtToVtt(srt).startsWith("WEBVTT"));
+            assert.equal(audioBufferToWavBlob({ sampleRate: 44100, numberOfChannels: 2, length: 16, getChannelData: () => new Float32Array(16) }).size, 108);
+            const pl = parseHlsManifest("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,KEYFORMAT=\"com.apple.streamingkeydelivery\",URI=\"skd://x\"\n#EXTINF:4,\na.ts", "https://example.com/m.m3u8");
+            assert.equal(pl.hasDrm, true);
+            assert.equal(parseIsoDuration("PT1H2M3.5S"), 3723.5);
+            console.log("All unit tests passed.");
+          '
+
+      - name: Security audit (production dependencies)
+        run: npm audit --omit=dev --audit-level=high

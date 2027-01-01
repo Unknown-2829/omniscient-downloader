@@ -1,8 +1,35 @@
 {
   "name": "omniscient-downloader",
   "version": "2.0.0",
-  "description": "Omniscient Downloader — Offline-first smart media engine (HLS, DASH, Live, Local Convert) + optional zero-disk Render Smart Bridge.",
+  "description": "Privacy-first, offline-first media downloader & converter (HLS, DASH, Live Streams, FFmpeg WASM) with optional zero-disk yt-dlp & Cloudflare WARP bridge.",
   "main": "server.js",
+  "license": "MIT",
+  "author": "Unknown-2829 (https://github.com/Unknown-2829)",
+  "homepage": "https://github.com/Unknown-2829/omniscient-downloader#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Unknown-2829/omniscient-downloader.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Unknown-2829/omniscient-downloader/issues"
+  },
+  "keywords": [
+    "video-downloader",
+    "audio-downloader",
+    "hls",
+    "dash",
+    "m3u8",
+    "mpd",
+    "ffmpeg-wasm",
+    "yt-dlp",
+    "cloudflare-warp",
+    "offline-first",
+    "pwa",
+    "docker",
+    "render",
+    "cloudflare-pages",
+    "vercel"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
