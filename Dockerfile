@@ -1,5 +1,5 @@
-# Use Debian-based Node 20 slim image
-FROM node:20-slim
+# Use Debian-based Node 24 LTS slim image (Node 20 reached EOL in April 2026)
+FROM node:24-slim
 
 # Install system dependencies (FFmpeg, Python 3, certs, curl, network tools, Cloudflare WARP)
 # Uses OS VERSION_CODENAME dynamically so base image updates never break the apt repo line.

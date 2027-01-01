@@ -1,10 +1,10 @@
 try {
-    require('dotenv').config();
+    require('dotenv').config({ quiet: true });
 } catch (e) {}
 
 const express = require('express');
 const cors = require('cors');
-const rateLimit = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

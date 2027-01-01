@@ -4,7 +4,7 @@
  * Never intercepts /api/* or cross-origin media streams.
  */
 
-const CACHE_NAME = 'omniscient-shell-v2.9';
+const CACHE_NAME = 'omniscient-shell-v3.0';
 const SHELL_ASSETS = [
     '/',
     '/index.html',

@@ -13,9 +13,9 @@ import { generateId } from './media-utils.js';
 
 const SETTINGS_KEY = 'omniscient_ffmpeg_settings_v1';
 const LOCAL_BASE = '/vendor/ffmpeg';
-const CDN_FFMPEG_PKG = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm';
-const CDN_CORE_ST = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm';
-const CDN_CORE_MT = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm';
+const CDN_FFMPEG_PKG = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.13.0/dist/esm';
+const CDN_CORE_ST = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.13.0/dist/esm';
+const CDN_CORE_MT = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.13.0/dist/esm';
 
 let ffmpegInstance = null;
 let loadedSource = null;
@@ -180,17 +180,8 @@ export async function ensureFfmpeg({ onStatus, allowCdnOverride = false } = {}) 
 
         const coreURL = await fetchAsBlobUrl(`${chosenCoreBase}/ffmpeg-core.js`, 'text/javascript');
         const wasmURL = await fetchAsBlobUrl(`${chosenCoreBase}/ffmpeg-core.wasm`, 'application/wasm');
+        // @ffmpeg/core-mt 0.13+ inlines its pthread worker — no separate workerURL needed
         const loadCfg = { coreURL, wasmURL, classWorkerURL };
-
-        if (useMt && !isLocal) {
-            try {
-                loadCfg.workerURL = await fetchAsBlobUrl(`${chosenCoreBase}/ffmpeg-core.worker.js`, 'text/javascript');
-            } catch {
-                // Fall back to single-threaded core if MT worker unavailable
-                loadCfg.coreURL = await fetchAsBlobUrl(`${CDN_CORE_ST}/ffmpeg-core.js`, 'text/javascript');
-                loadCfg.wasmURL = await fetchAsBlobUrl(`${CDN_CORE_ST}/ffmpeg-core.wasm`, 'application/wasm');
-            }
-        }
 
         onStatus?.('Starting converter…');
         await ff.load(loadCfg);

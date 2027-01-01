@@ -69,7 +69,7 @@ User Input (URL or Dropped File)
 ├── server.js                   # Optional Smart Bridge (yt-dlp + FFmpeg + WARP)
 ├── logger.js                   # Runtime file/console logger
 ├── storage.js                  # Optional S3 / Cloudflare R2 helper (legacy job fallback)
-├── Dockerfile                  # Render Docker image (Node 20 + Python 3 + FFmpeg + WARP)
+├── Dockerfile                  # Render Docker image (Node 24 LTS + Python 3 + FFmpeg + WARP)
 ├── start.sh                    # Container startup script
 ├── docker-compose.yml          # Local container setup
 ├── render.yaml                 # Render Blueprint (healthCheckPath: /api/health)
