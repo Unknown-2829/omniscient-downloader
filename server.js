@@ -9,6 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const net = require('net');
+const dns = require('dns');
 const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
 const logger = require('./logger');
@@ -84,6 +85,9 @@ const WARP_HOST = process.env.WARP_HOST || '127.0.0.1';
 const WARP_PORT = Number(process.env.WARP_PORT) || 4001;
 const INFO_CACHE_TTL_MS = 5 * 60 * 1000;
 const INFO_CACHE_MAX = 200;
+const LEGACY_JOB_TTL_MS = 30 * 60 * 1000;
+const MAX_CONCURRENT_LEGACY_JOBS = Math.max(1, Number(process.env.MAX_CONCURRENT_LEGACY_JOBS) || 4);
+const MAX_PLAYLIST_ITEMS = 50;
 
 app.set('trust proxy', 1);
 
@@ -152,21 +156,57 @@ const IP_LOCKED_HOST_PATTERNS = [
     /\.cdninstagram\.com$/i
 ];
 
+function isPrivateIPv4(ip) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT
+    if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark range
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+}
+
+function extractMappedIPv4(ipv6) {
+    const lower = ipv6.toLowerCase();
+    // Dotted form: ::ffff:127.0.0.1
+    const dotted = lower.match(/^(?:0+:){0,5}ffff:(\d+\.\d+\.\d+\.\d+)$/) || lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (dotted) return dotted[1];
+    // Hex form produced by Node URL parser: ::ffff:7f00:1
+    const hex = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hex) {
+        const hi = parseInt(hex[1], 16);
+        const lo = parseInt(hex[2], 16);
+        return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    }
+    return null;
+}
+
+function isPrivateIP(addr) {
+    const host = String(addr || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host) return true;
+    if (net.isIPv4(host)) return isPrivateIPv4(host);
+    if (net.isIPv6(host)) {
+        const clean = host.split('%')[0];
+        if (clean === '::' || clean === '::1') return true;
+        const mapped = extractMappedIPv4(clean);
+        if (mapped) return isPrivateIPv4(mapped);
+        if (clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80') || clean.startsWith('ff')) return true;
+        if (clean.startsWith('2001:db8:')) return true;
+        return false;
+    }
+    return false;
+}
+
 function isPrivateOrBlockedHost(hostname) {
     const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
     if (!host) return true;
-    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return true;
-    if (host === '::1' || host === '0.0.0.0') return true;
-    if (net.isIPv4(host)) {
-        const [a, b] = host.split('.').map(Number);
-        if (a === 10 || a === 127 || a === 0) return true;
-        if (a === 169 && b === 254) return true;
-        if (a === 192 && b === 168) return true;
-        if (a === 172 && b >= 16 && b <= 31) return true;
-    }
-    if (net.isIPv6(host)) {
-        if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) return true;
-    }
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+    if (net.isIP(host)) return isPrivateIP(host);
     return false;
 }
 
@@ -182,10 +222,30 @@ function validateExternalUrl(rawUrl) {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         return { ok: false, error: 'Only http:// and https:// URLs are allowed' };
     }
+    if (parsed.username || parsed.password) {
+        return { ok: false, error: 'Embedded URL credentials are not allowed' };
+    }
     if (isPrivateOrBlockedHost(parsed.hostname)) {
         return { ok: false, error: 'Private or local network URLs are blocked' };
     }
     return { ok: true, url: normalizeUrl(parsed.href), parsed };
+}
+
+async function validateAndResolveExternalUrl(rawUrl) {
+    const sync = validateExternalUrl(rawUrl);
+    if (!sync.ok) return sync;
+    const host = sync.parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (net.isIP(host)) return sync;
+    // Block hostnames that resolve to loopback/private/metadata IPs (guards against DNS rebinding)
+    try {
+        const records = await dns.promises.lookup(host, { all: true, verbatim: true });
+        if (records.some((r) => isPrivateIP(r.address))) {
+            return { ok: false, error: 'Private or local network URLs are blocked' };
+        }
+    } catch {
+        // Defer transient DNS resolution errors when an external proxy resolves remotely
+    }
+    return sync;
 }
 
 function normalizeUrl(inputUrl) {
@@ -267,15 +327,19 @@ function getSelectedProxy(proxyAlive) {
     return null;
 }
 
-function buildCommonYtdlpArgs(url, proxyUrl) {
+function buildCommonYtdlpArgs(url, proxyUrl, { allowPlaylist = false } = {}) {
     const args = [
-        '--no-check-certificates',
         '--no-warnings',
         '--geo-bypass',
-        '--no-playlist',
         '--socket-timeout', '15',
         '--js-runtimes', 'node'
     ];
+    if (!allowPlaylist) {
+        args.push('--no-playlist');
+    }
+    if (process.env.ALLOW_INSECURE_TLS === 'true') {
+        args.push('--no-check-certificates');
+    }
     if (process.env.YTDLP_REMOTE_COMPONENTS) {
         args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS.trim());
     }
@@ -508,6 +572,22 @@ function isDirectRedirectSafe(rawFormatUrl) {
 
 /* ======================== ROUTES ======================== */
 
+function clampQuality(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.max(144, Math.min(4320, Math.round(n)));
+}
+
+function clampSeconds(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(86_400 * 7, Math.floor(n));
+}
+
+function cleanMetadataTag(raw, maxLen = 180) {
+    return String(raw || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
 // GET /api/health
 app.get('/api/health', async (req, res) => {
     const proxyAlive = await isProxyAlive();
@@ -518,14 +598,96 @@ app.get('/api/health', async (req, res) => {
         ffmpeg: !!ffmpegPath,
         warpProxy: proxyAlive,
         cloudStorage: storage.isCloudEnabled(),
-        features: ['info', 'resolve', 'stream', 'subs', 'job'],
+        features: ['info', 'playlist', 'resolve', 'stream', 'subs', 'job', 'cancel'],
         uptime: Math.round(process.uptime())
     });
 });
 
+// GET /api/playlist — expands up to MAX_PLAYLIST_ITEMS entries using --flat-playlist
+app.get('/api/playlist', async (req, res) => {
+    const check = await validateAndResolveExternalUrl(req.query.url);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+    if (!ytdlpPath) return res.status(503).json({ error: 'yt-dlp binary not available' });
+
+    const proxyAlive = await isProxyAlive();
+    const proxyUrl = getSelectedProxy(proxyAlive);
+
+    const runFlat = (useProxy) => new Promise((resolve, reject) => {
+        const args = [
+            ...buildCommonYtdlpArgs(check.url, useProxy, { allowPlaylist: true }),
+            '--flat-playlist',
+            '--playlist-end', String(MAX_PLAYLIST_ITEMS),
+            '--dump-single-json',
+            '--skip-download',
+            check.url
+        ];
+        const child = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+        activeChildren.add(child);
+        let stdout = '';
+        let stdoutBytes = 0;
+        let stderr = '';
+        let aborted = false;
+        const timer = setTimeout(() => {
+            aborted = true;
+            killChildSafely(child);
+            reject(new Error('Playlist lookup timed out'));
+        }, 25_000);
+        child.stdout.on('data', (chunk) => {
+            stdoutBytes += chunk.length;
+            if (stdoutBytes > MAX_INFO_STDOUT_BYTES) {
+                aborted = true;
+                killChildSafely(child);
+                return;
+            }
+            stdout += chunk.toString();
+        });
+        child.stderr.on('data', (chunk) => { if (stderr.length < 2048) stderr += chunk.toString(); });
+        child.on('error', (err) => { clearTimeout(timer); activeChildren.delete(child); reject(err); });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            activeChildren.delete(child);
+            if (aborted) return reject(new Error('Playlist response exceeded limit'));
+            if (code !== 0) return reject(new Error(stderr.split('\n').filter(Boolean).pop() || `yt-dlp exit ${code}`));
+            try { resolve(JSON.parse(stdout)); } catch { reject(new Error('Failed to parse playlist metadata')); }
+        });
+    });
+
+    try {
+        let raw;
+        try {
+            raw = await runFlat(proxyUrl);
+        } catch (err) {
+            if (proxyUrl) raw = await runFlat(null);
+            else throw err;
+        }
+        const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
+        const entries = rawEntries.slice(0, MAX_PLAYLIST_ITEMS).map((e) => {
+            let entryUrl = e.url || e.webpage_url || '';
+            if (entryUrl && !/^https?:\/\//i.test(entryUrl) && e.id && String(raw.extractor_key || '').toLowerCase().includes('youtube')) {
+                entryUrl = `https://www.youtube.com/watch?v=${e.id}`;
+            }
+            if (!entryUrl || !validateExternalUrl(entryUrl).ok) return null;
+            return {
+                title: String(e.title || 'Media Item').slice(0, 180),
+                url: entryUrl,
+                duration: Number(e.duration) || 0
+            };
+        }).filter(Boolean);
+        return res.json({
+            title: raw.title || 'Playlist',
+            count: entries.length,
+            truncated: rawEntries.length >= MAX_PLAYLIST_ITEMS || (Number(raw.playlist_count) || 0) > MAX_PLAYLIST_ITEMS,
+            entries
+        });
+    } catch (err) {
+        logger.error(`Playlist lookup failed for ${logger.redactUrl(check.url)}: ${err.message}`);
+        return res.status(502).json({ error: 'Failed to load playlist entries.' });
+    }
+});
+
 // GET /api/info
 app.get('/api/info', async (req, res) => {
-    const check = validateExternalUrl(req.query.url);
+    const check = await validateAndResolveExternalUrl(req.query.url);
     if (!check.ok) return res.status(400).json({ error: check.error });
 
     const url = check.url;
@@ -591,13 +753,13 @@ app.get('/api/info', async (req, res) => {
 
 // GET /api/resolve — tries 1-hop Direct Redirect (saves 100% of server proxy bandwidth!)
 app.get('/api/resolve', async (req, res) => {
-    const check = validateExternalUrl(req.query.url);
+    const check = await validateAndResolveExternalUrl(req.query.url);
     if (!check.ok) return res.status(400).json({ error: check.error });
 
     const format = ALLOWED_FORMATS.has(String(req.query.format || '').toLowerCase())
         ? String(req.query.format).toLowerCase()
         : 'mp4';
-    const quality = Number(req.query.quality) || 0;
+    const quality = clampQuality(req.query.quality);
     const formatId = req.query.formatId && FORMAT_ID_RE.test(String(req.query.formatId)) ? String(req.query.formatId) : '';
 
     let cached = getCachedInfo(check.url);
@@ -671,7 +833,7 @@ function formatFriendlyStreamError(rawErr, fallbackMsg) {
 
 // GET /api/stream — Zero-Disk Live RAM Tunnel (Cobalt-style: yt-dlp -> stdout -> HTTP response!)
 app.get('/api/stream', downloadLimiter, async (req, res) => {
-    const check = validateExternalUrl(req.query.url);
+    const check = await validateAndResolveExternalUrl(req.query.url);
     if (!check.ok) return res.status(400).json({ error: check.error });
     if (!ytdlpPath) return res.status(503).json({ error: 'yt-dlp engine is unavailable on this server.' });
 
@@ -679,18 +841,20 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
         ? String(req.query.format).toLowerCase()
         : 'mp4';
     const isAudio = AUDIO_FORMATS.has(format);
-    const quality = Number(req.query.quality) || 0;
+    const quality = clampQuality(req.query.quality);
     const formatId = req.query.formatId && FORMAT_ID_RE.test(String(req.query.formatId)) ? String(req.query.formatId) : '';
     const audioBitrate = ALLOWED_BITRATES.has(String(req.query.audioBitrate || '')) ? String(req.query.audioBitrate) : '192k';
-    const startSec = Number(req.query.start) || 0;
-    const endSec = Number(req.query.end) || 0;
+    const startSec = clampSeconds(req.query.start);
+    const endSec = clampSeconds(req.query.end);
     const title = sanitizeFilename(req.query.title || 'omniscient-media');
+    const metaTitle = cleanMetadataTag(req.query.title || '');
+    const metaArtist = cleanMetadataTag(req.query.artist || '');
     const filename = `${title}${quality && !isAudio ? '_' + quality + 'p' : ''}.${format}`;
 
     const proxyAlive = await isProxyAlive();
     const proxyUrl = getSelectedProxy(proxyAlive);
 
-    logger.info(`[Stream] ${format.toUpperCase()} ${quality ? quality + 'p' : 'audio'} proxy=${!!proxyUrl} url=${check.url}`);
+    logger.info(`[Stream] ${format.toUpperCase()} ${quality ? quality + 'p' : 'audio'} proxy=${!!proxyUrl} url=${logger.redactUrl(check.url)}`);
 
     let closed = false;
     let currentYtdlp = null;
@@ -740,6 +904,7 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
             if (format === 'mp4') {
                 const h = quality ? `[height<=${quality}]` : '';
                 const baseFallback =
+                    `bestvideo[ext=mp4][vcodec^=avc1][protocol^=http]${h}+bestaudio[ext=m4a][protocol^=http]/` +
                     `bestvideo[ext=mp4][protocol^=http]${h}+bestaudio[ext=m4a][protocol^=http]/` +
                     `bestvideo[protocol^=http]${h}+bestaudio[protocol^=http]/` +
                     `best[ext=mp4][protocol^=http]${h}/` +
@@ -815,13 +980,17 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
             const ffArgs = ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0'];
             if (isAudio) {
                 ffArgs.push('-vn');
-                if (format === 'mp3') ffArgs.push('-c:a', 'libmp3lame', '-b:a', audioBitrate, '-f', 'mp3');
+                if (metaTitle) ffArgs.push('-metadata', `title=${metaTitle}`);
+                if (metaArtist) ffArgs.push('-metadata', `artist=${metaArtist}`);
+                if (format === 'mp3') ffArgs.push('-c:a', 'libmp3lame', '-b:a', audioBitrate, '-id3v2_version', '3', '-f', 'mp3');
                 else if (format === 'm4a') ffArgs.push('-c:a', 'aac', '-b:a', audioBitrate, '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4');
                 else if (format === 'aac') ffArgs.push('-c:a', 'aac', '-b:a', audioBitrate, '-f', 'adts');
                 else if (format === 'opus') ffArgs.push('-c:a', 'libopus', '-b:a', audioBitrate, '-f', 'ogg');
                 else if (format === 'wav') ffArgs.push('-c:a', 'pcm_s16le', '-f', 'wav');
                 else if (format === 'flac') ffArgs.push('-c:a', 'flac', '-f', 'flac');
             } else if (format === 'mp4') {
+                if (metaTitle) ffArgs.push('-metadata', `title=${metaTitle}`);
+                if (metaArtist) ffArgs.push('-metadata', `artist=${metaArtist}`);
                 ffArgs.push('-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4');
             } else if (format === 'webm') {
                 ffArgs.push('-c', 'copy', '-f', 'webm');
@@ -889,7 +1058,7 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
 
 // GET /api/subs — streams a single subtitle track (.vtt / .srt) from temporary OS directory
 app.get('/api/subs', downloadLimiter, async (req, res) => {
-    const check = validateExternalUrl(req.query.url);
+    const check = await validateAndResolveExternalUrl(req.query.url);
     if (!check.ok) return res.status(400).json({ error: check.error });
     if (!ytdlpPath) return res.status(503).json({ error: 'yt-dlp unavailable' });
 
@@ -956,10 +1125,14 @@ function sendProgress(jobId, data) {
     if (client) client.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
+const activeLegacyChildren = new Map(); // jobId -> ChildProcess
+
 function runYtdlpJob(args, jobId) {
     return new Promise((resolve, reject) => {
         if (!ytdlpPath) return reject(new Error('yt-dlp binary not found'));
         const child = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+        activeChildren.add(child);
+        activeLegacyChildren.set(jobId, child);
         let stderrBuffer = '';
         child.stdout.on('data', (data) => {
             for (const line of data.toString().split('\n')) {
@@ -983,15 +1156,32 @@ function runYtdlpJob(args, jobId) {
         });
         child.stderr.on('data', (data) => { stderrBuffer += data.toString(); });
         child.on('close', (code) => {
+            activeChildren.delete(child);
+            activeLegacyChildren.delete(jobId);
             if (code === 0) resolve();
             else {
                 const lines = stderrBuffer.split('\n').filter((l) => l.trim());
                 reject(new Error(lines.find((l) => /ERROR|Unable|Sign in/i.test(l)) || `yt-dlp exit ${code}`));
             }
         });
-        child.on('error', (err) => reject(err));
+        child.on('error', (err) => {
+            activeChildren.delete(child);
+            activeLegacyChildren.delete(jobId);
+            reject(err);
+        });
     });
 }
+
+app.post('/api/cancel', (req, res) => {
+    const jobId = String((req.body && req.body.jobId) || req.query.jobId || '').trim();
+    if (!jobId) return res.status(400).json({ error: 'jobId is required' });
+    const child = activeLegacyChildren.get(jobId);
+    if (!child) return res.status(404).json({ error: 'Job not active' });
+    killChildSafely(child);
+    activeLegacyChildren.delete(jobId);
+    sendProgress(jobId, { type: 'cancelled' });
+    return res.json({ cancelled: true, jobId });
+});
 
 app.get('/api/progress', (req, res) => {
     const { id } = req.query;
@@ -1011,12 +1201,15 @@ app.get('/api/progress', (req, res) => {
 });
 
 app.get('/api/download', downloadLimiter, async (req, res) => {
-    const check = validateExternalUrl(req.query.url);
+    const check = await validateAndResolveExternalUrl(req.query.url);
     const { jobId } = req.query;
     if (!check.ok || !jobId) return res.status(400).json({ error: check.error || 'jobId is required' });
+    if (activeLegacyChildren.size >= MAX_CONCURRENT_LEGACY_JOBS) {
+        return res.status(429).json({ error: 'Server is busy with other downloads. Please try again shortly.' });
+    }
 
     const format = req.query.format === 'mp3' ? 'mp3' : 'mp4';
-    const quality = Number(req.query.quality) || 0;
+    const quality = clampQuality(req.query.quality);
     const tempId = crypto.randomBytes(8).toString('hex');
     const downloadsDir = path.join(__dirname, 'downloads');
     fs.mkdirSync(downloadsDir, { recursive: true });
@@ -1053,9 +1246,9 @@ app.get('/api/download', downloadLimiter, async (req, res) => {
             const s3Key = `downloads/${tempId}/${downloadName}`;
             await storage.uploadFile(localPath, s3Key);
             try { fs.unlinkSync(localPath); } catch {}
-            activeJobs.set(tempId, { s3Key, filename: downloadName, localPath: null });
+            activeJobs.set(tempId, { s3Key, filename: downloadName, localPath: null, createdAt: Date.now() });
         } else {
-            activeJobs.set(tempId, { s3Key: null, filename: downloadName, localPath });
+            activeJobs.set(tempId, { s3Key: null, filename: downloadName, localPath, createdAt: Date.now() });
         }
         sendProgress(jobId, { type: 'ready', filename: downloadName, tempId });
     } catch (err) {
@@ -1100,17 +1293,25 @@ app.get('/api/serve', async (req, res) => {
     });
 });
 
-// Cleanup stale local fallback files older than 30 min
+// Cleanup stale local fallback files and activeJobs map entries older than 30 min
 setInterval(() => {
+    const now = Date.now();
+    for (const [id, meta] of activeJobs.entries()) {
+        if (now - (meta.createdAt || 0) > LEGACY_JOB_TTL_MS) {
+            if (meta.localPath) {
+                try { if (fs.existsSync(meta.localPath)) fs.unlinkSync(meta.localPath); } catch {}
+            }
+            activeJobs.delete(id);
+        }
+    }
     const dir = path.join(__dirname, 'downloads');
     if (!fs.existsSync(dir)) return;
-    const now = Date.now();
     try {
         for (const f of fs.readdirSync(dir)) {
             if (f === '.gitkeep') continue;
             const fp = path.join(dir, f);
             try {
-                if (now - fs.statSync(fp).mtimeMs > 30 * 60 * 1000) fs.unlinkSync(fp);
+                if (now - fs.statSync(fp).mtimeMs > LEGACY_JOB_TTL_MS) fs.unlinkSync(fp);
             } catch {}
         }
     } catch {}

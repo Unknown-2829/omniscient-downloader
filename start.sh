@@ -9,6 +9,8 @@ if [ -n "${COOKIES_BASE64:-}" ]; then
     echo "[Cookies] Decoding COOKIES_BASE64 into ephemeral runtime file..."
     umask 077
     if printf '%s' "$COOKIES_BASE64" | base64 -d > /tmp/yt-cookies.txt 2>/dev/null && [ -s /tmp/yt-cookies.txt ]; then
+        chown node:node /tmp/yt-cookies.txt 2>/dev/null || true
+        chmod 600 /tmp/yt-cookies.txt 2>/dev/null || true
         export COOKIES_FILE="/tmp/yt-cookies.txt"
         echo "[Cookies] Ready."
     else
@@ -86,5 +88,13 @@ fi
 # Prevent server.js from re-running yt-dlp update concurrently with live traffic
 export SKIP_YTDLP_UPDATE=true
 
-echo "[Server] Launching Omniscient Smart Bridge v2 on port ${PORT:-3000}..."
+# Ensure writable directories and readable yt-dlp binary before dropping root privileges
+mkdir -p /app/downloads /app/logs
+chown -R node:node /app/downloads /app/logs 2>/dev/null || true
+chmod -R a+rX /app/node_modules/youtube-dl-exec/bin/ 2>/dev/null || true
+
+echo "[Server] Launching Omniscient Downloader server on port ${PORT:-3000}..."
+if [ "$(id -u)" = "0" ] && id node >/dev/null 2>&1; then
+    exec su -s /bin/sh node -c "exec node /app/server.js"
+fi
 exec node /app/server.js

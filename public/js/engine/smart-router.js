@@ -24,6 +24,7 @@ export function getBridgeSettings() {
                 bridgeUrl: '', // Empty = auto-detect same-origin /api
                 routingMode: 'smart', // 'smart' | 'offline-only' | 'online-first'
                 concurrency: 4,
+                maxConcurrentJobs: 2,
                 preferDiskPicker: false,
                 ...JSON.parse(raw)
             };
@@ -35,6 +36,7 @@ export function getBridgeSettings() {
         bridgeUrl: '',
         routingMode: 'smart',
         concurrency: 4,
+        maxConcurrentJobs: 2,
         preferDiskPicker: false
     };
 }
@@ -352,7 +354,7 @@ export async function tryBridgeDirectResolve(bridgeBase, { url, quality, format,
     }
 }
 
-export function buildBridgeStreamUrl(bridgeBase, { url, quality, format, formatId, audioBitrate, startTime, endTime, title }) {
+export function buildBridgeStreamUrl(bridgeBase, { url, quality, format, formatId, audioBitrate, startTime, endTime, title, artist }) {
     const params = new URLSearchParams({
         url,
         format: format || 'mp4'
@@ -363,7 +365,34 @@ export function buildBridgeStreamUrl(bridgeBase, { url, quality, format, formatI
     if (startTime > 0) params.set('start', String(Math.floor(startTime)));
     if (endTime !== null && endTime > startTime) params.set('end', String(Math.ceil(endTime)));
     if (title) params.set('title', title);
+    if (artist) params.set('artist', artist);
     return `${bridgeBase}/api/stream?${params.toString()}`;
+}
+
+export function isPlaylistUrl(rawUrl) {
+    try {
+        const parsed = new URL(String(rawUrl || '').trim());
+        const host = parsed.hostname.toLowerCase();
+        if (host.includes('youtube.com') || host.includes('youtu.be')) {
+            return parsed.pathname.includes('/playlist') || (parsed.searchParams.has('list') && !parsed.searchParams.has('v'));
+        }
+        return /\/(?:playlists?|sets|albums?)\//i.test(parsed.pathname);
+    } catch {
+        return false;
+    }
+}
+
+export async function fetchBridgePlaylist(bridgeBase, url, signal) {
+    const res = await fetch(`${bridgeBase}/api/playlist?url=${encodeURIComponent(url)}`, {
+        method: 'GET',
+        mode: 'cors',
+        signal
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        throw new Error(data.error || `Playlist lookup failed (HTTP ${res.status})`);
+    }
+    return data;
 }
 
 export function buildBridgeSubtitleUrl(bridgeBase, { url, lang, ext = 'vtt' }) {

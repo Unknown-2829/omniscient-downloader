@@ -32,9 +32,10 @@ RUN npm install --omit=dev --no-audit --no-fund \
 # Copy application files
 COPY . .
 
-# Ensure executable entrypoint and clean runtime directories
+# Ensure executable entrypoint and clean runtime directories owned by non-root `node` user
 RUN chmod +x /app/start.sh \
     && mkdir -p /app/downloads /app/logs \
+    && chown -R node:node /app/downloads /app/logs \
     && chmod 775 /app/downloads /app/logs
 
 # Linux / Render Free (512 MB RAM) runtime optimizations

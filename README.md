@@ -34,25 +34,25 @@ There is no user account system, database, analytics, or dependency on third-par
 
 ### Downloading & Stream Parsing
 - **Smart URL & file classifier** — Detects `.m3u8`/`.m3u`, `.mpd`, direct video/audio URLs, subtitle files, extensionless CDN links (via `Content-Type` probe), 18 named platforms, bare domains (auto-adds `https://`), and multi-link pastes (routed automatically to the Queue).
-- **Direct file downloader** — Streams files with `AbortController` cancellation, HTTP `Range` pause/resume reconnects, exponential backoff retries (including `Retry-After` on `429`/`5xx`), and live speed/ETA smoothing.
+- **Direct file downloader** — Streams files with `AbortController` cancellation, HTTP `Range` pause/resume reconnects (truncating/resetting the writer if an origin ignores `Range` and replies `200`), exponential backoff retries (including `Retry-After` on `429`/`5xx`), and live speed/ETA smoothing.
 - **Pure-JS HLS (`.m3u8`) engine**:
   - Master playlist quality variants plus separate audio and subtitle track groups
-  - `#EXT-X-BYTERANGE` and fragmented MP4 `#EXT-X-MAP` initialization segments (including rotating init maps on live streams)
+  - `#EXT-X-BYTERANGE` and fragmented MP4 `#EXT-X-MAP` initialization segments (including rotating init maps on live streams and VOD `#EXT-X-DISCONTINUITY` boundaries)
   - Native **WebCrypto `AES-128-CBC`** decryption with key caching and RFC 8216 sequence IV handling
   - DRM detection (`SAMPLE-AES` and non-`identity` `KEYFORMAT` such as FairPlay)
   - Segment-level clip trimming (`start` / `end` timecodes)
 - **Pure-JS DASH (`.mpd`) engine**:
-  - Parses `AdaptationSet`, `Representation`, video/audio/subtitle tracks, and ISO-8601 durations
+  - Parses `AdaptationSet`, `Representation`, video/audio/subtitle tracks, and ISO-8601 durations (selecting the longest content period in multi-period manifests)
   - Supports `SegmentTemplate` (`$RepresentationID$`, `$Number$`, `$Number%05d$`, `$Time$`, `$Bandwidth$`), `SegmentTimeline` (`<S t d r/>` including negative repeat counts), `SegmentList`, and single-file `SegmentBase`
-  - Detects Widevine, PlayReady, FairPlay, and CENC `ContentProtection` schemes
+  - Per-track Widevine, PlayReady, FairPlay, and CENC `ContentProtection` detection (keeps non-DRM qualities selectable)
   - Downloads video and audio tracks concurrently and performs lossless client-side muxing (`-c copy +faststart`)
-- **Platform extraction via `yt-dlp`** — Deduplicates video quality buckets per resolution/FPS (preferring direct `https` streams over `m3u8` for streaming stability), lists audio tracks and prioritized manual/auto subtitles (formatted cleanly with `Intl.DisplayNames`), caches metadata in memory for 5 minutes (200 entries, 8 MB stdout cap), and falls back to YouTube `oEmbed` when extraction fails.
+- **Platform extraction & playlists via `yt-dlp`** — Deduplicates video quality buckets per resolution/FPS (preferring direct `https` and H.264/avc1 MP4 streams), expands playlists (up to 50 items via `/api/playlist`) directly into the Queue, embeds `title`/`artist` container tags on streamed outputs, lists audio tracks and prioritized manual/auto subtitles (formatted with `Intl.DisplayNames`), caches metadata in memory for 5 minutes (200 entries, 8 MB stdout cap), and falls back to YouTube `oEmbed` when extraction fails.
 - **1-hop redirect or live pipe** — `/api/resolve` redirects the browser directly to the CDN URL when safe (skipping HLS/DASH and IP-locked hosts such as `googlevideo.com`, `fbcdn.net`, and `cdninstagram.com`). Otherwise `/api/stream` pipes `yt-dlp` (and `ffmpeg` when remuxing/transcoding) straight through RAM to the HTTP response without writing to disk.
 
 ### Live Stream Recording
-- Records live `.m3u8` playlists directly in the browser with selectable variant quality.
+- Records live `.m3u8` playlists directly in the browser with selectable variant quality, or live platform streams (YouTube, Twitch, Kick, etc.) as MKV via the connected backend.
 - Tracks elapsed time, saved bytes, segment count, and throughput while deduplicating sequence numbers (bounded cache so multi-hour recordings stay memory-safe).
-- Supports AES-128 encrypted and fMP4 live streams (saves `.mp4` for fMP4 or `.ts` for MPEG-TS).
+- Supports AES-128 encrypted and fMP4 live streams (saves `.mp4` for fMP4, `.ts` for MPEG-TS, or `.mkv` via backend); clicking **Stop & Save** finalizes and saves the recorded bytes cleanly.
 - Shows a persistent cross-tab **Activity Bar** with elapsed time, size, and quick **Stop** button while browsing other tabs.
 
 ### Local Conversion & Trimming
@@ -69,7 +69,7 @@ There is no user account system, database, analytics, or dependency on third-par
 - **1-click handoff** — Completed downloads under 300 MB (up to 3 most recent) expose a **Convert / Trim** button straight into the Convert tab.
 
 ### Queue, Storage & PWA
-- **Batch queue** — Up to 2 concurrent downloads (with 1–8 configurable parallel segment workers per job), pause/resume/cancel/retry controls, in-place DOM updates, and live Canvas speed sparklines.
+- **Batch queue** — 1–4 configurable simultaneous downloads (and 1–8 parallel segment workers per job), pause/resume/cancel/retry controls, in-place DOM updates, and live Canvas speed sparklines.
 - **Adaptive large-file writer** — Writes via `File System Access API` (`showSaveFilePicker`, opt-in on Chromium) → **OPFS** (Origin Private File System sandbox disk) → in-memory `Blob` fallback. Auto-prunes stale OPFS temp files older than 2 hours on startup, with manual usage inspection and cleanup in Settings.
 - **Local history** — Stores up to 100 entries in `localStorage` with instant search, re-analyze shortcut, delete, and JSON export.
 - **Installable PWA & UX** — App-shell Service Worker (`sw.js`, never caches `/api/*` or external media), Web Share Target (`/?url=` / `/?text=`), global drag-and-drop file overlay, inline video/audio preview, collapsible **More options** panel (Trim + Subtitles), self-contained SVG icon set (no FontAwesome or Google Fonts CDN), responsive down to `360px` mobile widths.
@@ -168,11 +168,13 @@ The container (`node:24-slim`) bundles `python3`, system `ffmpeg` (stripping dup
 | :--- | :---: | :--- | :--- |
 | `/api/health` | `GET` | — | Returns `{ status, version, ytdlp, ffmpeg, warpProxy, cloudStorage, features, uptime }` |
 | `/api/info` | `GET` | `url` | Returns normalized title, thumbnail, uploader, duration, `isLive`, video `formats`, `audioFormats`, and `subtitles` |
+| `/api/playlist` | `GET` | `url` | Expands up to 50 playlist entries via `--flat-playlist` |
 | `/api/resolve` | `GET` | `url`, `format`, `quality`, `formatId` | Returns `{ mode: "redirect", url, filename, ext }` when a non-IP-locked direct file URL is available, otherwise `{ mode: "stream" }` |
-| `/api/stream` | `GET` | `url`, `format`, `quality`, `formatId`, `audioBitrate`, `start`, `end`, `title` | Pipes `yt-dlp` (and `ffmpeg` for `mp4`/`webm`/audio transcoding) directly to the response with `X-Omniscient-Mode: live-tunnel` |
+| `/api/stream` | `GET` | `url`, `format`, `quality`, `formatId`, `audioBitrate`, `start`, `end`, `title`, `artist` | Pipes `yt-dlp` (and `ffmpeg` for `mp4`/`webm`/audio transcoding + metadata tags) directly to the response with `X-Omniscient-Mode: live-tunnel` |
 | `/api/subs` | `GET` | `url`, `lang`, `ext` (`vtt`\|`srt`) | Downloads one subtitle track via an ephemeral temp dir; returns HTTP `429` if upstream rate-limits |
 | `/api/progress` | `GET` | `id` | Legacy SSE progress stream for `/api/download` |
-| `/api/download` | `GET` | `url`, `jobId`, `format` (`mp4`\|`mp3`), `quality` | Legacy background download job (uses local `downloads/` or S3 if configured) |
+| `/api/download` | `GET` | `url`, `jobId`, `format` (`mp4`\|`mp3`), `quality` | Legacy background download job (uses local `downloads/` or S3 if configured; capped at `MAX_CONCURRENT_LEGACY_JOBS`) |
+| `/api/cancel` | `POST` | `jobId` | Cancels an active legacy download job |
 | `/api/serve` | `GET` | `tempId`, `filename` | Serves and cleans up a completed legacy job file |
 
 ---
@@ -199,6 +201,10 @@ Copy [`.env.example`](.env.example) to `.env` and adjust as needed.
 | `YTDLP_USER_AGENT` | — | Optional custom `user-agent` header for `yt-dlp` |
 | `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX` | `900000` / `180` | Rate limit window and max requests on `/api/*` |
 | `DOWNLOAD_LIMIT_WINDOW_MS` / `DOWNLOAD_LIMIT_MAX` | `3600000` / `30` | Rate limit window and max requests on `/api/stream`, `/api/subs`, `/api/download` |
+| `MAX_CONCURRENT_LEGACY_JOBS` | `4` | Max concurrent legacy `/api/download` processes |
+| `ALLOW_INSECURE_TLS` | `false` | Set to `true` to pass `--no-check-certificates` to `yt-dlp` (not recommended) |
+| `LOG_MAX_BYTES` | `5242880` | Max `logs/app.log` size before rotating to `logs/app.log.1` |
+| `SYNC_LOGS_TO_CLOUD` | `false` | Opt-in S3 upload for `logs/app.log` every 30 minutes |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET_NAME` | — | Optional S3/R2/B2/MinIO config for legacy `/api/download` & log sync |
 | `S3_REGION`, `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE` | `us-east-1` / — / — | Optional S3 endpoint settings |
 | `DELETE_FROM_CLOUD_AFTER_DOWNLOAD` | `true` | Delete S3 object after `/api/serve` completes |
@@ -225,10 +231,10 @@ Note that Cloudflare Pages enforces a 25 MB per-file limit, so host self-hosted 
 - **Cross-origin isolation required for multi-threading** — `@ffmpeg/core-mt` activates only when `COOP: same-origin` and `COEP: credentialless` headers are served; otherwise single-threaded `@ffmpeg/core` is used.
 - **Disk picker availability** — Direct folder save (`showSaveFilePicker`) is only supported on Chromium-based browsers (Chrome/Edge); other browsers use OPFS or Blob download.
 - **Backend operational notes**:
-  - `server.js` passes `--no-check-certificates` to `yt-dlp`.
   - `ALLOWED_ORIGINS` allows all origins when left unset.
-  - `logger.js` writes timestamped runtime logs (including requested stream URLs) to `logs/app.log` and syncs that file to S3 every 30 minutes if `S3_*` credentials are configured.
-  - Literal private/local IPv4/IPv6 hosts and `localhost` are blocked by the SSRF check, but DNS-to-private-IP resolution and IPv4-mapped IPv6 addresses are not resolved pre-flight.
+  - `logger.js` strips URL query strings and credentials before writing to `logs/app.log` (rotates at `LOG_MAX_BYTES`, default 5 MB). Cloud log sync is disabled unless `SYNC_LOGS_TO_CLOUD=true`.
+  - Pre-flight SSRF checks block literal private/reserved IPv4, IPv6, IPv4-mapped IPv6 (`::ffff:*`), embedded credentials, and hostnames resolving to private IPs; upstream HTTP redirects followed internally by `yt-dlp` are not re-validated.
+  - `/api/stream` produces fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`) for diskless live piping; remux in **Convert → Fast Mode** if an older player requires standard `+faststart` seeking.
   - Inside managed PaaS containers without `NET_ADMIN` / `/dev/net/tun`, `cloudflare-warp` may fail to connect; `start.sh` detects this via `cdn-cgi/trace` and falls back to direct egress or `PROXY_URL`.
 
 ---

@@ -23,7 +23,9 @@ import {
     smartInspectUrl,
     tryBridgeDirectResolve,
     buildBridgeStreamUrl,
-    buildBridgeSubtitleUrl
+    buildBridgeSubtitleUrl,
+    isPlaylistUrl,
+    fetchBridgePlaylist
 } from './engine/smart-router.js';
 import { getHistory, addHistoryEntry, removeHistoryEntry, clearHistory, exportHistoryJson } from './engine/history.js';
 import {
@@ -216,7 +218,7 @@ function sendBlobToConvert(blob, filename) {
 }
 
 const queue = createQueueManager({
-    maxConcurrent: 2,
+    maxConcurrent: getBridgeSettings().maxConcurrentJobs || 2,
     onChange: renderQueue
 });
 
@@ -342,6 +344,35 @@ async function handleAnalyze(rawUrl) {
         return;
     }
 
+    // Auto-route playlist links straight to the Queue when backend is connected
+    if (isPlaylistUrl(url) && state.bridgeHealth?.online && getBridgeSettings().routingMode !== 'offline-only') {
+        hideFetchError();
+        stopInlinePreview();
+        $('resultCard').classList.add('hidden');
+        setFetchLoading(true, 'Loading playlist entries…');
+        try {
+            const pl = await fetchBridgePlaylist(state.bridgeHealth.base, url);
+            setFetchLoading(false);
+            if (!Array.isArray(pl.entries) || pl.entries.length === 0) {
+                showFetchError('No downloadable items were found in this playlist.');
+                return;
+            }
+            $('batchUrlsInput').value = pl.entries.map((e) => e.url).join('\n');
+            $('urlInput').value = '';
+            updateInputChip();
+            switchTab('queue');
+            enqueueBatchUrls();
+            if (pl.truncated) {
+                showToast(`Loaded first ${pl.entries.length} items from "${pl.title}".`, 'info', 4000);
+            }
+            return;
+        } catch (err) {
+            setFetchLoading(false);
+            showFetchError(err?.message || 'Failed to load playlist.');
+            return;
+        }
+    }
+
     state.inlineJobId = null;
     state.advancedOpen = false;
     $('trimStart').value = '';
@@ -441,8 +472,8 @@ function renderResultCard() {
         btn.classList.toggle('active', btn.dataset.outputKind === state.outputKind);
     });
 
-    // Live button
-    $('sendToLiveBtn').classList.toggle('hidden', !(item.isLive && item.engine === 'offline' && item.kind.startsWith('hls')));
+    // Live button (works for offline HLS and connected backend live streams)
+    $('sendToLiveBtn').classList.toggle('hidden', !item.isLive);
     $('togglePreviewBtn').classList.toggle('hidden', !((item.kind === 'direct-video' || item.kind === 'direct-audio') && item.previewUrl));
     $('trimSection').classList.toggle('hidden', !!item.isLive);
 
@@ -503,10 +534,15 @@ function renderResultCard() {
 
     updateAdvancedToggleUi();
 
-    // Action hint
+    // Action hint (respects per-track DASH DRM so non-DRM qualities remain downloadable)
     const hint = $('activeResultHint');
-    if (item.hasDrm) {
-        hint.textContent = 'This video is copy-protected and cannot be downloaded.';
+    const selectedList = state.outputKind === 'audio' && item.audioTracks?.length > 0 ? item.audioTracks : (item.variants || []);
+    const activeVariant = selectedList[state.selectedVariantIdx] || selectedList[0];
+    const isBlockedByDrm = item.hasDrm || !!activeVariant?.hasDrm;
+    if (isBlockedByDrm) {
+        hint.textContent = item.hasDrm
+            ? 'This video is copy-protected and cannot be downloaded.'
+            : 'This selected quality is copy-protected. Choose another option.';
         hint.classList.remove('hidden');
         $('downloadActionBtn').disabled = true;
     } else if (item.kind === 'dash' && state.outputKind === 'video' && item.audioTracks?.length > 0) {
@@ -557,6 +593,19 @@ function renderVariantChips() {
         btn.addEventListener('click', () => {
             state.selectedVariantIdx = Number(btn.dataset.variantIdx);
             renderVariantChips();
+            const selList = state.outputKind === 'audio' && item.audioTracks?.length > 0 ? item.audioTracks : (item.variants || []);
+            const v = selList[state.selectedVariantIdx];
+            const blocked = item.hasDrm || !!v?.hasDrm;
+            $('downloadActionBtn').disabled = blocked;
+            if (blocked) {
+                $('activeResultHint').textContent = 'This selected quality is copy-protected. Choose another option.';
+                $('activeResultHint').classList.remove('hidden');
+            } else if (item.kind === 'dash' && state.outputKind === 'video' && item.audioTracks?.length > 0) {
+                $('activeResultHint').textContent = 'Video and audio will be downloaded together and saved as one file.';
+                $('activeResultHint').classList.remove('hidden');
+            } else {
+                $('activeResultHint').classList.add('hidden');
+            }
         });
     });
 }
@@ -932,7 +981,8 @@ function buildDownloadSpec(item, opts = {}) {
                 audioBitrate: outputKind === 'audio' ? audioBitrate : '',
                 startTime,
                 endTime,
-                title: baseTitle
+                title: baseTitle,
+                artist: item.uploader || ''
             });
 
             update({ stage: 'Connecting…', percent: null });
@@ -1188,19 +1238,24 @@ async function startLiveRecording() {
         ? $('liveVariantSelect').value
         : rawUrl;
 
+    const info = classifyUrl(targetUrl);
+    const useBridgeLive = info.valid && info.kind !== 'hls' && state.bridgeHealth?.online && getBridgeSettings().routingMode !== 'offline-only';
+
     let isFmp4Live = false;
-    try {
-        const check = await loadHlsManifest(targetUrl);
-        if (check.type === 'master' && check.variants.length > 0) {
-            targetUrl = check.variants[0].url;
-            const mediaCheck = await loadHlsManifest(targetUrl);
-            isFmp4Live = !!mediaCheck.isFmp4;
-        } else {
-            isFmp4Live = !!check.isFmp4;
+    if (!useBridgeLive) {
+        try {
+            const check = await loadHlsManifest(targetUrl);
+            if (check.type === 'master' && check.variants.length > 0) {
+                targetUrl = check.variants[0].url;
+                const mediaCheck = await loadHlsManifest(targetUrl);
+                isFmp4Live = !!mediaCheck.isFmp4;
+            } else {
+                isFmp4Live = !!check.isFmp4;
+            }
+        } catch (err) {
+            showToast(`Stream check failed: ${err.message}`, 'error');
+            return;
         }
-    } catch (err) {
-        showToast(`Stream check failed: ${err.message}`, 'error');
-        return;
     }
 
     state.liveRecording = true;
@@ -1209,26 +1264,66 @@ async function startLiveRecording() {
     $('liveStartBtn').disabled = true;
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const ext = isFmp4Live ? 'mp4' : 'ts';
+    const ext = useBridgeLive ? 'mkv' : (isFmp4Live ? 'mp4' : 'ts');
     const filename = `omniscient-live-${stamp}.${ext}`;
-    const writer = await createStreamWriter(filename, isFmp4Live ? 'video/mp4' : 'video/mp2t', {
+    const writer = await createStreamWriter(filename, useBridgeLive ? 'video/x-matroska' : (isFmp4Live ? 'video/mp4' : 'video/mp2t'), {
         preferDiskPicker: getBridgeSettings().preferDiskPicker,
         autoSave: true
     });
 
     try {
-        await recordHlsLive(targetUrl, writer, {
-            signal: state.liveAbort.signal,
-            onProgress: (p) => {
-                state.liveElapsedText = formatTime(p.wallSec);
-                state.liveBytesText = formatBytes(p.bytesRecorded);
-                $('liveElapsed').textContent = state.liveElapsedText;
-                $('liveBytes').textContent = state.liveBytesText;
-                $('liveSegments').textContent = String(p.segmentsRecorded);
-                $('liveSpeed').textContent = formatSpeed(p.speed);
-                updateActivityBar();
+        if (useBridgeLive) {
+            const streamUrl = buildBridgeStreamUrl(state.bridgeHealth.base, {
+                url: targetUrl,
+                format: 'mkv',
+                title: `omniscient-live-${stamp}`
+            });
+            const startedAt = performance.now();
+            let bytesRecorded = 0;
+            const res = await fetch(streamUrl, { mode: 'cors', signal: state.liveAbort.signal });
+            if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                throw new Error(errData.error || `Server stream error (HTTP ${res.status})`);
             }
-        });
+            const reader = res.body.getReader();
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value?.byteLength) {
+                        await writer.write(value);
+                        bytesRecorded += value.byteLength;
+                        const wallSec = Math.max(0.1, (performance.now() - startedAt) / 1000);
+                        state.liveElapsedText = formatTime(wallSec);
+                        state.liveBytesText = formatBytes(bytesRecorded);
+                        $('liveElapsed').textContent = state.liveElapsedText;
+                        $('liveBytes').textContent = state.liveBytesText;
+                        $('liveSegments').textContent = 'LIVE';
+                        $('liveSpeed').textContent = formatSpeed(bytesRecorded / wallSec);
+                        updateActivityBar();
+                    }
+                }
+            } catch (err) {
+                // Treat Stop button abort as clean finish so recorded bytes are saved!
+                if (err?.name !== 'AbortError') throw err;
+                await reader.cancel().catch(() => {});
+            } finally {
+                reader.releaseLock?.();
+            }
+        } else {
+            await recordHlsLive(targetUrl, writer, {
+                signal: state.liveAbort.signal,
+                onProgress: (p) => {
+                    state.liveElapsedText = formatTime(p.wallSec);
+                    state.liveBytesText = formatBytes(p.bytesRecorded);
+                    $('liveElapsed').textContent = state.liveElapsedText;
+                    $('liveBytes').textContent = state.liveBytesText;
+                    $('liveSegments').textContent = String(p.segmentsRecorded);
+                    $('liveSpeed').textContent = formatSpeed(p.speed);
+                    updateActivityBar();
+                }
+            });
+        }
         const saved = await writer.finalize();
         if (saved.bytesWritten > 0) {
             addHistoryEntry({ title: `Live Recording (${stamp})`, filename: saved.filename, url: rawUrl, format: ext.toUpperCase(), size: saved.bytesWritten, mode: 'live' });
@@ -1237,8 +1332,13 @@ async function startLiveRecording() {
             showToast('Recording stopped before any segments arrived.', 'warn');
         }
     } catch (err) {
-        await writer.abort().catch(() => {});
-        showToast(`Live recording failed: ${err.message}`, 'error');
+        if (err?.name === 'AbortError') {
+            await writer.abort().catch(() => {});
+            showToast('Recording stopped before any data arrived.', 'info');
+        } else {
+            await writer.abort().catch(() => {});
+            showToast(`Live recording failed: ${err.message}`, 'error');
+        }
     } finally {
         state.liveRecording = false;
         state.liveAbort = null;
@@ -1488,6 +1588,8 @@ async function populateSettingsModal() {
     $('bridgeUrlInput').value = bridge.bridgeUrl;
     $('concurrencyInput').value = String(bridge.concurrency);
     $('concurrencyVal').textContent = String(bridge.concurrency);
+    $('maxJobsInput').value = String(bridge.maxConcurrentJobs || 2);
+    $('maxJobsVal').textContent = String(bridge.maxConcurrentJobs || 2);
     $('diskPickerToggle').checked = !!bridge.preferDiskPicker;
     $('ffmpegBaseInput').value = ff.customBaseUrl;
     $('ffmpegCdnToggle').checked = !!ff.allowCdnFallback;
@@ -1593,7 +1695,9 @@ function init() {
         if (!state.inspected?.url) return;
         $('liveUrlInput').value = state.inspected.url;
         switchTab('live');
-        loadLiveVariants(state.inspected.url);
+        if (state.inspected.engine === 'offline' && state.inspected.kind.startsWith('hls')) {
+            loadLiveVariants(state.inspected.url);
+        }
     });
 
     const triggerDownload = (isInline = false) => {
@@ -1680,6 +1784,9 @@ function init() {
     $('concurrencyInput').addEventListener('input', (e) => {
         $('concurrencyVal').textContent = e.target.value;
     });
+    $('maxJobsInput').addEventListener('input', (e) => {
+        $('maxJobsVal').textContent = e.target.value;
+    });
     $('testBridgeBtn').addEventListener('click', async () => {
         const raw = $('bridgeUrlInput').value.trim();
         $('bridgeTestResult').textContent = 'Testing connection…';
@@ -1694,12 +1801,14 @@ function init() {
         populateSettingsModal();
     });
     $('saveSettingsBtn').addEventListener('click', async () => {
-        saveBridgeSettings({
+        const saved = saveBridgeSettings({
             routingMode: $('routingModeSelect').value,
             bridgeUrl: $('bridgeUrlInput').value.trim(),
             concurrency: Number($('concurrencyInput').value) || 4,
+            maxConcurrentJobs: Number($('maxJobsInput').value) || 2,
             preferDiskPicker: $('diskPickerToggle').checked
         });
+        queue.setMaxConcurrent(saved.maxConcurrentJobs);
         saveFfmpegSettings({
             customBaseUrl: $('ffmpegBaseInput').value.trim(),
             allowCdnFallback: $('ffmpegCdnToggle').checked

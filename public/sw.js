@@ -4,7 +4,7 @@
  * Never intercepts /api/* or cross-origin media streams.
  */
 
-const CACHE_NAME = 'omniscient-shell-v3.0';
+const CACHE_NAME = 'omniscient-shell-v3.1';
 const SHELL_ASSETS = [
     '/',
     '/index.html',
@@ -31,7 +31,8 @@ const SHELL_ASSETS = [
 self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(CACHE_NAME)
-            .then((cache) => cache.addAll(SHELL_ASSETS))
+            // Use allSettled so one transient fetch failure does not abort the entire SW install
+            .then((cache) => Promise.allSettled(SHELL_ASSETS.map((asset) => cache.add(asset))))
             .then(() => self.skipWaiting())
     );
 });

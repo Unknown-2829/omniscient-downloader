@@ -118,6 +118,11 @@ export async function createStreamWriter(filename, mimeType = 'application/octet
                     await writable.write({ type: 'write', position, data });
                     if (position + data.byteLength > bytesWritten) bytesWritten = position + data.byteLength;
                 },
+                async reset() {
+                    if (typeof writable.truncate === 'function') await writable.truncate(0);
+                    if (typeof writable.seek === 'function') await writable.seek(0);
+                    bytesWritten = 0;
+                },
                 async finalize() {
                     await writable.close();
                     return { savedDirectly: true, filename: handle.name || safeName, bytesWritten, mode: 'fs-access' };
@@ -163,6 +168,11 @@ export async function createStreamWriter(filename, mimeType = 'application/octet
                         await writable.write({ type: 'write', position, data });
                         if (position + data.byteLength > bytesWritten) bytesWritten = position + data.byteLength;
                     },
+                    async reset() {
+                        if (typeof writable.truncate === 'function') await writable.truncate(0);
+                        if (typeof writable.seek === 'function') await writable.seek(0);
+                        bytesWritten = 0;
+                    },
                     async finalize({ returnFile = false } = {}) {
                         await writable.close();
                         const file = await fileHandle.getFile();
@@ -207,6 +217,10 @@ export async function createStreamWriter(filename, mimeType = 'application/octet
             const data = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
             chunks.push(data);
             bytesWritten += data.byteLength;
+        },
+        async reset() {
+            chunks.length = 0;
+            bytesWritten = 0;
         },
         async finalize({ returnFile = false } = {}) {
             const blob = new Blob(chunks, { type: mimeType });

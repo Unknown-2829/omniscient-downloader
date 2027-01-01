@@ -234,7 +234,12 @@ export async function downloadDirectStream(url, writer, options = {}) {
             const crMatch = cr.match(/\/(\d+)$/);
             totalBytes = crMatch ? Number(crMatch[1]) : cl;
         } else if (res.status === 200) {
-            // Server ignored Range header — restart writer sequentially
+            // Server ignored Range header — truncate/reset writer before restarting from byte 0
+            if (typeof writer.reset === 'function') {
+                await writer.reset();
+            } else {
+                throw new Error('Server ignored Range resume header and writer cannot restart cleanly.');
+            }
             downloaded = 0;
             const cl = Number(res.headers.get('content-length')) || 0;
             if (cl > 0) totalBytes = cl;

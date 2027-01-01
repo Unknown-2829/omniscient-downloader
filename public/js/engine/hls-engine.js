@@ -332,16 +332,32 @@ export async function downloadHlsVod(mediaPlaylist, writer, options = {}) {
 
     const decrypt = createAesDecryptor(signal);
 
-    // Fetch & write fMP4 init map first (deduped)
-    const initMap = segments[0].map || mediaPlaylist.initMap;
-    if (initMap && initMap.url) {
-        const headers = initMap.range ? { Range: `bytes=${initMap.range.start}-${initMap.range.end}` } : {};
-        const initRes = await fetchWithRetry(initMap.url, { headers, mode: 'cors' }, retries, signal);
-        let initBytes = new Uint8Array(await initRes.arrayBuffer());
-        if (initMap.key?.method === 'AES-128') {
-            initBytes = await decrypt(initBytes, initMap.key, mediaPlaylist.mediaSequence);
+    // Track current #EXT-X-MAP init segment in commit order so mid-stream discontinuities update cleanly
+    const initCache = new Map();
+    let lastInitKey = '';
+
+    const writeInitMapIfChanged = async (mapInfo) => {
+        if (!mapInfo || !mapInfo.url) return;
+        const keyStr = `${mapInfo.url}|${mapInfo.range ? `${mapInfo.range.start}-${mapInfo.range.end}` : ''}|${mapInfo.key?.url || ''}`;
+        if (keyStr === lastInitKey) return;
+        lastInitKey = keyStr;
+        let initBytes = initCache.get(keyStr);
+        if (!initBytes) {
+            const headers = mapInfo.range ? { Range: `bytes=${mapInfo.range.start}-${mapInfo.range.end}` } : {};
+            const initRes = await fetchWithRetry(mapInfo.url, { headers, mode: 'cors' }, retries, signal);
+            initBytes = new Uint8Array(await initRes.arrayBuffer());
+            if (mapInfo.key?.method === 'AES-128') {
+                initBytes = await decrypt(initBytes, mapInfo.key, mediaPlaylist.mediaSequence);
+            }
+            initCache.set(keyStr, initBytes);
         }
         await writer.write(initBytes);
+    };
+
+    // Prime initial map before segment workers start (for streams that share a single init header)
+    const initialMap = segments[0].map || mediaPlaylist.initMap;
+    if (initialMap && initialMap.url) {
+        await writeInitMapIfChanged(initialMap);
     }
 
     const result = await downloadSegmentsConcurrent(segments, {
@@ -355,7 +371,10 @@ export async function downloadHlsVod(mediaPlaylist, writer, options = {}) {
             }
             return data;
         },
-        onSegmentReady: async (data) => {
+        onSegmentReady: async (data, _idx, seg) => {
+            if (seg?.map?.url) {
+                await writeInitMapIfChanged(seg.map);
+            }
             await writer.write(data);
         },
         onProgress

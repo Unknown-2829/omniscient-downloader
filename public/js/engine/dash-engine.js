@@ -252,29 +252,42 @@ export function parseDashManifest(xmlText, manifestUrl) {
     const isLive = (mpd.getAttribute('type') || 'static').toLowerCase() === 'dynamic';
     const totalDuration = parseIsoDuration(mpd.getAttribute('mediaPresentationDuration'));
     const mpdBaseUrl = getBaseUrl(mpd, manifestUrl);
-    const drmNodes = [...doc.querySelectorAll('*')].filter((el) => el.localName === 'ContentProtection');
-    const hasDrm = drmNodes.some((el) => {
+    const isDrmProtectionNode = (el) => {
         const scheme = (el.getAttribute('schemeIdUri') || '').toLowerCase();
-        // Flag actual Widevine, PlayReady, FairPlay, or CENC protection schemes
+        // Match Widevine, PlayReady, FairPlay, or CENC protection schemes
         return scheme.includes('edef8ba9-79d6-4ace-a3c8-27dcd51d21ed') ||
             scheme.includes('9a04f079-9840-4286-ab92-e65be0885f95') ||
             scheme.includes('94ce86fb-07ff-4f43-adb8-93d2fa968ca2') ||
             scheme.includes('mp4protection');
-    });
+    };
+    const elementHasDrm = (el) => getDirectChildren(el, 'ContentProtection').some(isDrmProtectionNode);
 
     const videoTracks = [];
     const audioTracks = [];
     const subtitles = [];
 
     const periods = getDirectChildren(mpd, 'Period');
-    const period = periods[0]; // Primary period
-    if (!period) throw new Error('No <Period> found in DASH manifest.');
+    if (periods.length === 0) throw new Error('No <Period> found in DASH manifest.');
+
+    // Prefer the longest content period when multi-period MPDs start with a short bumper/ad
+    let period = periods[0];
+    if (periods.length > 1) {
+        let bestDur = parseIsoDuration(period.getAttribute('duration'));
+        for (let p = 1; p < periods.length; p++) {
+            const d = parseIsoDuration(periods[p].getAttribute('duration'));
+            if (d > bestDur) {
+                bestDur = d;
+                period = periods[p];
+            }
+        }
+    }
 
     const periodDuration = parseIsoDuration(period.getAttribute('duration')) || totalDuration;
     const periodBaseUrl = getBaseUrl(period, mpdBaseUrl);
 
     for (const adapt of getDirectChildren(period, 'AdaptationSet')) {
         const adaptBaseUrl = getBaseUrl(adapt, periodBaseUrl);
+        const adaptHasDrm = elementHasDrm(adapt);
         const contentType = (adapt.getAttribute('contentType') || '').toLowerCase();
         const adaptMime = (adapt.getAttribute('mimeType') || '').toLowerCase();
         const lang = adapt.getAttribute('lang') || '';
@@ -286,6 +299,7 @@ export function parseDashManifest(xmlText, manifestUrl) {
         const isText = contentType === 'text' || adaptMime.includes('vtt') || adaptMime.includes('ttml');
 
         for (const rep of getDirectChildren(adapt, 'Representation')) {
+            const repHasDrm = adaptHasDrm || elementHasDrm(rep);
             const repMime = (rep.getAttribute('mimeType') || adaptMime).toLowerCase();
             const repBaseUrl = getBaseUrl(rep, adaptBaseUrl);
             const id = rep.getAttribute('id') || `${videoTracks.length + audioTracks.length}`;
@@ -315,10 +329,11 @@ export function parseDashManifest(xmlText, manifestUrl) {
                     codecs,
                     mimeType: repMime || 'video/mp4',
                     ext,
+                    hasDrm: repHasDrm,
                     init,
                     segments,
                     filesize: periodDuration > 0 && bandwidth > 0 ? Math.round((bandwidth / 8) * periodDuration) : 0,
-                    label: height ? `${height}p${fps && fps > 30 ? fps : ''}` : (formatBitrate(bandwidth) || id)
+                    label: `${height ? `${height}p${fps && fps > 30 ? fps : ''}` : (formatBitrate(bandwidth) || id)}${repHasDrm ? ' (DRM)' : ''}`
                 });
             } else if (isAudio || repMime.startsWith('audio/')) {
                 audioTracks.push({
@@ -330,10 +345,11 @@ export function parseDashManifest(xmlText, manifestUrl) {
                     codecs,
                     mimeType: repMime || 'audio/mp4',
                     ext: repMime.includes('webm') ? 'webm' : 'm4a',
+                    hasDrm: repHasDrm,
                     init,
                     segments,
                     filesize: periodDuration > 0 && bandwidth > 0 ? Math.round((bandwidth / 8) * periodDuration) : 0,
-                    label: `${lang ? lang.toUpperCase() + ' • ' : ''}${formatBitrate(bandwidth) || 'Audio'}`
+                    label: `${lang ? lang.toUpperCase() + ' • ' : ''}${formatBitrate(bandwidth) || 'Audio'}${repHasDrm ? ' (DRM)' : ''}`
                 });
             } else if (isText) {
                 subtitles.push({
@@ -348,14 +364,20 @@ export function parseDashManifest(xmlText, manifestUrl) {
         }
     }
 
-    videoTracks.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
-    audioTracks.sort((a, b) => b.bandwidth - a.bandwidth);
+    // Put non-DRM tracks ahead of DRM tracks when sorting by resolution/bitrate
+    videoTracks.sort((a, b) => (Number(a.hasDrm) - Number(b.hasDrm)) || (b.height - a.height) || (b.bandwidth - a.bandwidth));
+    audioTracks.sort((a, b) => (Number(a.hasDrm) - Number(b.hasDrm)) || (b.bandwidth - a.bandwidth));
+
+    const hasDrm = videoTracks.length > 0
+        ? videoTracks.every((t) => t.hasDrm)
+        : (audioTracks.length > 0 && audioTracks.every((t) => t.hasDrm));
 
     return {
         type: 'dash',
         url: manifestUrl,
         isLive,
         hasDrm,
+        periodCount: periods.length,
         totalDuration: periodDuration,
         videoTracks,
         audioTracks,
@@ -382,6 +404,10 @@ export async function downloadDashTrack(track, writer, options = {}) {
         endTime = null,
         onProgress
     } = options;
+
+    if (track.hasDrm) {
+        throw new Error('This DASH track is DRM-protected and cannot be downloaded.');
+    }
 
     let segments = track.segments || [];
     const isSingle = segments.length === 1 && segments[0].singleFile;
