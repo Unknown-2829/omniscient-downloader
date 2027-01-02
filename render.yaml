@@ -14,7 +14,7 @@ services:
       - key: ENABLE_WARP
         value: "true"
       - key: SKIP_YTDLP_UPDATE
-        value: "true"
+        value: "false"
       - key: DELETE_FROM_CLOUD_AFTER_DOWNLOAD
         value: "true"
       - key: RATE_LIMIT_MAX

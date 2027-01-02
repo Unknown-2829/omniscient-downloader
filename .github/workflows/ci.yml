@@ -131,6 +131,9 @@ jobs:
                   if (res.ok) {
                     const body = await res.json();
                     assert.strictEqual(body.status, "ok");
+                    assert.strictEqual(typeof body.warpVerified, "boolean");
+                    assert.strictEqual(typeof body.hasCookies, "boolean");
+                    assert.strictEqual(typeof body.proxyConfigured, "boolean");
                     assert.ok(body.features.includes("playlist"));
                     assert.ok(body.features.includes("cancel"));
                     ready = true;

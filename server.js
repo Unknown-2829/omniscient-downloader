@@ -11,7 +11,7 @@ const path = require('path');
 const net = require('net');
 const dns = require('dns');
 const crypto = require('crypto');
-const { spawn, execSync } = require('child_process');
+const { spawn, execSync, execFile } = require('child_process');
 const logger = require('./logger');
 const storage = require('./storage');
 
@@ -316,6 +316,109 @@ function isProxyAlive(host = WARP_HOST, port = WARP_PORT, timeoutMs = 1500) {
     });
 }
 
+const WARP_VERIFY_TTL_MS = 60_000;
+const WARP_ROTATE_COOLDOWN_MS = 60_000;
+let warpVerifyCache = { ts: 0, verified: false, mode: 'off' };
+let lastWarpRotateAt = 0;
+let warpRotateInFlight = null;
+
+function hasCustomProxyEnv() {
+    return !!((process.env.PROXY_URL && process.env.PROXY_URL.trim()) || (process.env.PROXY_LIST && process.env.PROXY_LIST.trim()));
+}
+
+function hasCookiesFile() {
+    return !!(process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE.trim()));
+}
+
+function isYoutubeUrl(url) {
+    try {
+        const host = new URL(url).hostname.toLowerCase();
+        return host === 'youtu.be' || host.endsWith('.youtube.com') || host === 'youtube.com' || host.endsWith('.youtube-nocookie.com');
+    } catch {
+        return false;
+    }
+}
+
+function isBotGateError(msg) {
+    return /Sign in to confirm|not a bot/i.test(String(msg || ''));
+}
+
+function checkWarpVerified(force = false) {
+    if (!force && Date.now() - warpVerifyCache.ts < WARP_VERIFY_TTL_MS) {
+        return Promise.resolve({ verified: warpVerifyCache.verified, mode: warpVerifyCache.mode });
+    }
+    return isProxyAlive().then((alive) => {
+        if (!alive) {
+            warpVerifyCache = { ts: Date.now(), verified: false, mode: 'off' };
+            return { verified: false, mode: 'off' };
+        }
+        return new Promise((resolve) => {
+            execFile(
+                'curl',
+                ['-fsS', '--max-time', '3', '-x', `socks5h://${WARP_HOST}:${WARP_PORT}`, 'https://www.cloudflare.com/cdn-cgi/trace'],
+                { timeout: 4500 },
+                (err, stdout) => {
+                    if (err) {
+                        warpVerifyCache = { ts: Date.now(), verified: false, mode: 'off' };
+                        return resolve({ verified: false, mode: 'off' });
+                    }
+                    const match = String(stdout || '').match(/^warp=(on|plus)$/m);
+                    const verified = !!match;
+                    const mode = match ? match[1] : 'off';
+                    warpVerifyCache = { ts: Date.now(), verified, mode };
+                    resolve({ verified, mode });
+                }
+            );
+        });
+    });
+}
+
+function runWarpCli(args, timeoutMs = 6000) {
+    return new Promise((resolve) => {
+        execFile('warp-cli', ['--accept-tos', ...args], { timeout: timeoutMs }, (err) => {
+            resolve(!err);
+        });
+    });
+}
+
+function rotateWarpIp() {
+    if (process.env.ENABLE_WARP === 'false' || hasCustomProxyEnv()) return Promise.resolve(false);
+    if (warpRotateInFlight) return warpRotateInFlight;
+    if (Date.now() - lastWarpRotateAt < WARP_ROTATE_COOLDOWN_MS) return Promise.resolve(false);
+
+    lastWarpRotateAt = Date.now();
+    warpRotateInFlight = (async () => {
+        try {
+            const disconnected = await runWarpCli(['disconnect'], 5000);
+            if (!disconnected) {
+                logger.warn('[WARP] Rotation skipped (warp-cli unavailable or socket denied).');
+                return false;
+            }
+            await new Promise((r) => setTimeout(r, 1000));
+            const connected = await runWarpCli(['connect'], 6000);
+            if (!connected) {
+                logger.warn('[WARP] Reconnect command failed after rotation attempt.');
+                return false;
+            }
+            for (let i = 0; i < 6; i++) {
+                await new Promise((r) => setTimeout(r, 1200));
+                const check = await checkWarpVerified(true);
+                if (check.verified) {
+                    logger.info(`[WARP] Rotated egress IP (warp=${check.mode}).`);
+                    return true;
+                }
+            }
+            logger.warn('[WARP] Rotation did not verify active routing yet.');
+            return false;
+        } catch {
+            return false;
+        } finally {
+            warpRotateInFlight = null;
+        }
+    })();
+    return warpRotateInFlight;
+}
+
 function getSelectedProxy(proxyAlive) {
     if (process.env.PROXY_URL && process.env.PROXY_URL.trim()) {
         return process.env.PROXY_URL.trim();
@@ -328,7 +431,7 @@ function getSelectedProxy(proxyAlive) {
     return null;
 }
 
-function buildCommonYtdlpArgs(url, proxyUrl, { allowPlaylist = false } = {}) {
+function buildCommonYtdlpArgs(url, proxyUrl, { allowPlaylist = false, playerClientOverride = '' } = {}) {
     const args = [
         '--no-warnings',
         '--geo-bypass',
@@ -344,14 +447,14 @@ function buildCommonYtdlpArgs(url, proxyUrl, { allowPlaylist = false } = {}) {
     if (process.env.YTDLP_REMOTE_COMPONENTS) {
         args.push('--remote-components', process.env.YTDLP_REMOTE_COMPONENTS.trim());
     }
-    // Optional custom player client override via env; otherwise let latest yt-dlp pick automatically
-    if (process.env.YTDLP_PLAYER_CLIENT && (url.includes('youtube.com') || url.includes('youtu.be'))) {
-        args.push('--extractor-args', `youtube:player_client=${process.env.YTDLP_PLAYER_CLIENT.trim()}`);
+    const client = (process.env.YTDLP_PLAYER_CLIENT && process.env.YTDLP_PLAYER_CLIENT.trim()) || playerClientOverride;
+    if (client && isYoutubeUrl(url)) {
+        args.push('--extractor-args', `youtube:player_client=${client}`);
     }
     if (process.env.YTDLP_USER_AGENT) {
         args.push('--add-header', `user-agent:${process.env.YTDLP_USER_AGENT.trim()}`);
     }
-    if (process.env.COOKIES_FILE && fs.existsSync(process.env.COOKIES_FILE.trim())) {
+    if (hasCookiesFile()) {
         args.push('--cookies', process.env.COOKIES_FILE.trim());
     }
     if (proxyUrl) {
@@ -391,10 +494,10 @@ function setCachedInfo(url, data, rawInfo) {
     infoCache.set(url, { ts: Date.now(), data, rawInfo });
 }
 
-function fetchJsonWithYtdlp(url, proxyUrl, timeoutMs = 45_000) {
+function fetchJsonWithYtdlp(url, proxyUrl, timeoutMs = 45_000, opts = {}) {
     return new Promise((resolve, reject) => {
         if (!ytdlpPath) return reject(new Error('yt-dlp binary not available'));
-        const args = [...buildCommonYtdlpArgs(url, proxyUrl), '--dump-single-json', '--skip-download', url];
+        const args = [...buildCommonYtdlpArgs(url, proxyUrl, opts), '--dump-single-json', '--skip-download', url];
         const child = spawn(ytdlpPath, args, { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
         activeChildren.add(child);
         let stdout = '';
@@ -592,12 +695,17 @@ function cleanMetadataTag(raw, maxLen = 180) {
 // GET /api/health
 app.get('/api/health', async (req, res) => {
     const proxyAlive = await isProxyAlive();
+    const warpCheck = proxyAlive ? await checkWarpVerified() : { verified: false, mode: 'off' };
     res.json({
         status: 'ok',
         version: '2.1.0',
         ytdlp: !!ytdlpPath,
         ffmpeg: !!ffmpegPath,
         warpProxy: proxyAlive,
+        warpVerified: warpCheck.verified,
+        warpMode: warpCheck.mode,
+        proxyConfigured: hasCustomProxyEnv(),
+        hasCookies: hasCookiesFile(),
         cloudStorage: storage.isCloudEnabled(),
         features: ['info', 'playlist', 'resolve', 'stream', 'subs', 'job', 'cancel'],
         uptime: Math.round(process.uptime())
@@ -698,6 +806,7 @@ app.get('/api/info', async (req, res) => {
         return res.json(cached.data);
     }
 
+    let botBlocked = false;
     if (ytdlpPath) {
         try {
             let pending = inFlightInfo.get(url);
@@ -710,8 +819,28 @@ app.get('/api/info', async (req, res) => {
                         rawInfo = await fetchJsonWithYtdlp(url, proxyUrl);
                     } catch (err) {
                         logger.error(`yt-dlp info error (proxy=${!!proxyUrl}): ${err.message}`);
-                        if (!proxyUrl) throw err;
-                        rawInfo = await fetchJsonWithYtdlp(url, null);
+                        if (isBotGateError(err.message) && isYoutubeUrl(url)) {
+                            // Rotate WARP once (cooldown-gated) & try alternate client before giving up
+                            const rotated = proxyUrl && !hasCustomProxyEnv() ? await rotateWarpIp() : false;
+                            const tryAltClient = !process.env.YTDLP_PLAYER_CLIENT;
+                            if (rotated || tryAltClient) {
+                                try {
+                                    rawInfo = await fetchJsonWithYtdlp(url, proxyUrl, 35_000, {
+                                        playerClientOverride: tryAltClient ? 'web_embedded' : ''
+                                    });
+                                } catch (errAlt) {
+                                    if (isBotGateError(errAlt.message)) botBlocked = true;
+                                    throw errAlt;
+                                }
+                            } else {
+                                botBlocked = true;
+                                throw err;
+                            }
+                        } else if (proxyUrl) {
+                            rawInfo = await fetchJsonWithYtdlp(url, null);
+                        } else {
+                            throw err;
+                        }
                     }
                     const data = normalizeYtdlpInfo(rawInfo, videoId);
                     setCachedInfo(url, data, rawInfo);
@@ -724,6 +853,7 @@ app.get('/api/info', async (req, res) => {
             const result = await pending;
             return res.json(result.data);
         } catch (err) {
+            if (isBotGateError(err.message)) botBlocked = true;
             logger.error(`yt-dlp info retry error: ${err.message}`);
         }
     }
@@ -741,6 +871,7 @@ app.get('/api/info', async (req, res) => {
                     extractor: 'YouTube',
                     duration: 0,
                     isLive: false,
+                    botBlocked,
                     formats: [
                         { formatId: '', height: 1080, fps: 30, ext: 'mp4', hasAudio: false, label: '1080p' },
                         { formatId: '', height: 720, fps: 30, ext: 'mp4', hasAudio: false, label: '720p' },
@@ -821,16 +952,24 @@ app.get('/api/resolve', async (req, res) => {
     return res.json({ mode: 'stream' });
 });
 
-function formatFriendlyStreamError(rawErr, fallbackMsg) {
+function formatFriendlyStreamError(rawErr, fallbackMsg, ctx = {}) {
     const text = String(rawErr || '');
+    const proxyActive = !!ctx.proxyActive;
+    const cookiesActive = !!ctx.cookiesActive;
     if (/3436169992|HTTP Error 403|403: Forbidden/i.test(text)) {
-        return 'The source temporarily blocked this download (403). Please retry in a moment or enable WARP/proxy.';
+        return 'The source temporarily blocked this download (403). Please retry shortly or configure COOKIES_BASE64 / PROXY_URL on the server.';
     }
     if (/HTTP Error 429|Too Many Requests/i.test(text)) {
         return 'Too many requests to the source right now. Please wait a minute and try again.';
     }
-    if (/Sign in to confirm|bot/i.test(text)) {
-        return 'The source asked for sign-in / bot verification. Enable WARP proxy or cookies on the server.';
+    if (isBotGateError(text)) {
+        if (cookiesActive) {
+            return 'YouTube rejected the session / cookies (expired or IP-flagged). Refresh COOKIES_BASE64 or use a residential PROXY_URL.';
+        }
+        if (proxyActive) {
+            return 'YouTube blocked the server and WARP IP for bot verification. Retry shortly, or add COOKIES_BASE64 / a residential PROXY_URL on the server.';
+        }
+        return 'YouTube asked for sign-in / bot verification. Enable WARP proxy, COOKIES_BASE64, or a residential PROXY_URL on the server.';
     }
     if (/Private video|Members-only/i.test(text)) {
         return 'This video is private or members-only and cannot be downloaded.';
@@ -884,10 +1023,10 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
         setContentDisposition(res, filename);
     };
 
-    const runStreamAttempt = (useProxy, allowNoProxyFallback, useFormatId = true, allowTransientRetry = true) => {
+    const runStreamAttempt = (useProxy, allowNoProxyFallback, useFormatId = true, allowTransientRetry = true, playerClientOverride = '', allowBotRetry = true) => {
         if (closed) return;
         const args = [
-            ...buildCommonYtdlpArgs(check.url, useProxy),
+            ...buildCommonYtdlpArgs(check.url, useProxy, { playerClientOverride }),
             '--quiet', '--no-progress',
             '--retries', '5',
             '--fragment-retries', '5',
@@ -960,12 +1099,33 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
 
             if (effectiveFormatId && /Requested format is not available/i.test(ytdlpErr)) {
                 logger.warn(`[Stream] formatId=${effectiveFormatId} rejected; retrying with resilient selector...`);
-                runStreamAttempt(useProxy, allowNoProxyFallback, false, allowTransientRetry);
+                runStreamAttempt(useProxy, allowNoProxyFallback, false, allowTransientRetry, playerClientOverride, allowBotRetry);
+                return;
+            }
+            if (isBotGateError(combined) && isYoutubeUrl(check.url)) {
+                if (allowBotRetry && !process.env.YTDLP_PLAYER_CLIENT) {
+                    logger.warn('[Stream] Bot verification detected; attempting WARP rotation (if eligible) and alternate client...');
+                    (async () => {
+                        if (useProxy && !hasCustomProxyEnv()) await rotateWarpIp();
+                        if (!closed && !res.headersSent) {
+                            runStreamAttempt(useProxy, false, false, false, 'web_embedded', false);
+                        }
+                    })();
+                    return;
+                }
+                logger.error(`[Stream] Bot gate blocked: ${combined.slice(0, 220)}`);
+                res.status(502).json({
+                    error: formatFriendlyStreamError(ytdlpErr || ffErr, fallbackMsg, {
+                        proxyActive: !!useProxy || proxyAlive,
+                        cookiesActive: hasCookiesFile()
+                    })
+                });
+                cleanup();
                 return;
             }
             if (allowNoProxyFallback) {
                 logger.warn(`[Stream] Proxy attempt failed before headers; retrying direct...`);
-                runStreamAttempt(null, false, useFormatId, allowTransientRetry);
+                runStreamAttempt(null, false, useFormatId, allowTransientRetry, playerClientOverride, allowBotRetry);
                 return;
             }
             // Retry once on transient HTTP 403 / AVERROR_HTTP_FORBIDDEN (3436169992)
@@ -974,12 +1134,17 @@ app.get('/api/stream', downloadLimiter, async (req, res) => {
                 killChildSafely(currentYtdlp);
                 killChildSafely(currentFf);
                 setTimeout(() => {
-                    if (!closed && !res.headersSent) runStreamAttempt(useProxy, false, false, false);
+                    if (!closed && !res.headersSent) runStreamAttempt(useProxy, false, false, false, playerClientOverride, false);
                 }, 800);
                 return;
             }
             logger.error(`[Stream] Failed: ${combined.slice(0, 300) || fallbackMsg}`);
-            res.status(502).json({ error: formatFriendlyStreamError(ytdlpErr || ffErr, fallbackMsg) });
+            res.status(502).json({
+                error: formatFriendlyStreamError(ytdlpErr || ffErr, fallbackMsg, {
+                    proxyActive: !!useProxy || proxyAlive,
+                    cookiesActive: hasCookiesFile()
+                })
+            });
             cleanup();
         };
 
@@ -1325,7 +1490,7 @@ setInterval(() => {
 }, 10 * 60 * 1000).unref?.();
 
 const server = app.listen(PORT, () => {
-    logger.info(`Omniscient Smart Bridge v2 listening on port ${PORT}`);
+    logger.info(`Omniscient Downloader v2.1.0 listening on port ${PORT}`);
     updateYtdlpAsync();
 });
 

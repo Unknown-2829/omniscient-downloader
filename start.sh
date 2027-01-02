@@ -72,8 +72,9 @@ else
     echo "[WARP] Disabled (ENABLE_WARP=${ENABLE_WARP})."
 fi
 
-# Non-hanging yt-dlp nightly update (max 45s so Render health checks never time out)
-if [ "${SKIP_BOOT_YTDLP_UPDATE:-false}" != "true" ]; then
+# Optional synchronous boot update (disabled by default so cold boots finish immediately;
+# server.js runs a non-blocking background yt-dlp update after listening).
+if [ "${FORCE_BOOT_YTDLP_UPDATE:-false}" = "true" ]; then
     YT_DLP_PATH=$(find /app/node_modules -name "yt-dlp" -type f 2>/dev/null | head -1)
     if [ -n "$YT_DLP_PATH" ]; then
         chmod +x "$YT_DLP_PATH"
@@ -85,13 +86,13 @@ if [ "${SKIP_BOOT_YTDLP_UPDATE:-false}" != "true" ]; then
     fi
 fi
 
-# Prevent server.js from re-running yt-dlp update concurrently with live traffic
-export SKIP_YTDLP_UPDATE=true
+# Let server.js update yt-dlp in background after boot unless explicitly skipped
+export SKIP_YTDLP_UPDATE="${SKIP_YTDLP_UPDATE:-false}"
 
-# Ensure writable directories and readable yt-dlp binary before dropping root privileges
+# Ensure writable directories and updatable yt-dlp binary before dropping root privileges
 mkdir -p /app/downloads /app/logs
-chown -R node:node /app/downloads /app/logs 2>/dev/null || true
-chmod -R a+rX /app/node_modules/youtube-dl-exec/bin/ 2>/dev/null || true
+chown -R node:node /app/downloads /app/logs /app/node_modules/youtube-dl-exec/bin 2>/dev/null || true
+chmod -R u+rwX,go+rX /app/node_modules/youtube-dl-exec/bin/ 2>/dev/null || true
 
 echo "[Server] Launching Omniscient Downloader server on port ${PORT:-3000}..."
 if [ "$(id -u)" = "0" ] && id node >/dev/null 2>&1; then
